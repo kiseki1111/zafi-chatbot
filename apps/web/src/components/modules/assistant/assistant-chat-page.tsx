@@ -292,8 +292,9 @@ export function AssistantChatPage() {
       };
       eventSource.onmessage = (event) => {
         try {
-          const payload = JSON.parse(event.data);
-          if (payload?.type === "ping") return;
+          const rawPayload = JSON.parse(event.data);
+          const payload = rawPayload?.type ? rawPayload : rawPayload?.data;
+          if (!payload || payload.type === "ping") return;
           const targetPhone = payload?.data?.phone;
           if (!targetPhone) return;
 

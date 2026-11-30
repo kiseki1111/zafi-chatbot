@@ -1,6 +1,6 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import type OpenAI from 'openai';
-import { Observable, Subject, interval, merge } from 'rxjs';
+import { Observable, Subject, merge, timer } from 'rxjs';
 import { filter, map } from 'rxjs/operators';
 import { OPENAI_CLIENT, OPENAI_MODEL } from '../../core/openai/openai.module';
 import { PrismaService } from '../../core/prisma/prisma.service';
@@ -100,8 +100,9 @@ export class HrisAssistantService {
       }),
       map((e) => ({ data: e }) as MessageEvent),
     );
-    // ponytail: keepalive tiap 25 detik agar Cloudflare/Traefik tidak memutus koneksi SSE yang idle
-    const heartbeat$ = interval(25_000).pipe(
+    // ponytail: timer(0, 15_000) langsung flush HTTP 200 header di 0ms (SseStream menunda header sampai emit pertama)
+    // + keepalive tiap 15 detik agar Cloudflare/Traefik tidak memutus koneksi SSE
+    const heartbeat$ = timer(0, 15_000).pipe(
       map(() => ({ data: { type: 'ping' } }) as MessageEvent),
     );
     return merge(stream$, heartbeat$);
