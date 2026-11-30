@@ -1,6 +1,7 @@
-import { Body, Controller, ForbiddenException, Get, Optional, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, ForbiddenException, Get, Optional, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { HrisService } from './hris.service';
 import { HrisAssistantService } from './hris-assistant.service';
+import { HrisWhitelistService } from './hris-whitelist.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 
 /** Staf tenant (dikelola lewat halaman HRIS di dashboard chatbot) yang boleh memakai integrasi ini. */
@@ -15,6 +16,7 @@ export class HrisController {
   constructor(
     private readonly hrisService: HrisService,
     @Optional() private readonly hrisAssistant?: HrisAssistantService,
+    @Optional() private readonly hrisWhitelist?: HrisWhitelistService,
   ) {}
 
   private requireStaff(req: any): string | null {
@@ -113,5 +115,69 @@ export class HrisController {
       return { handled: false, reply: 'Layanan Asisten HRD tidak tersedia.' };
     }
     return this.hrisAssistant.handleMessage(tenantId, body?.phone || '', body?.text || '');
+  }
+
+  // --- Whitelist Nomor WA Asisten HR & Finance (per-tenant) ---
+
+  @Get('whitelist')
+  async listWhitelist(@Req() req: any) {
+    const tenantId = this.requireStaff(req);
+    if (!this.hrisWhitelist) {
+      return { items: [], summary: { total: 0, activeCount: 0, waVerifiedCount: 0, departmentsCount: 0 } };
+    }
+    return this.hrisWhitelist.list(tenantId);
+  }
+
+  @Post('whitelist')
+  async addWhitelist(
+    @Req() req: any,
+    @Body()
+    body: {
+      phone: string;
+      name: string;
+      nik?: string;
+      department?: string;
+      position?: string;
+      isRegisteredOnWa?: boolean;
+      enabled?: boolean;
+      note?: string;
+    },
+  ) {
+    const tenantId = this.requireStaff(req);
+    if (!this.hrisWhitelist) {
+      throw new ForbiddenException('Layanan whitelist tidak tersedia.');
+    }
+    return this.hrisWhitelist.add(tenantId, body);
+  }
+
+  @Post('whitelist/sync')
+  async syncWhitelist(@Req() req: any) {
+    const tenantId = this.requireStaff(req);
+    if (!this.hrisWhitelist) {
+      throw new ForbiddenException('Layanan whitelist tidak tersedia.');
+    }
+    return this.hrisWhitelist.syncFromHris(tenantId);
+  }
+
+  @Patch('whitelist/:id')
+  async toggleWhitelist(
+    @Req() req: any,
+    @Param('id') id: string,
+    @Body() body: { enabled?: boolean; note?: string },
+  ) {
+    const tenantId = this.requireStaff(req);
+    if (!this.hrisWhitelist) {
+      throw new ForbiddenException('Layanan whitelist tidak tersedia.');
+    }
+    return this.hrisWhitelist.toggle(tenantId, id, body?.enabled, body?.note);
+  }
+
+  @Delete('whitelist/:id')
+  async deleteWhitelist(@Req() req: any, @Param('id') id: string) {
+    const tenantId = this.requireStaff(req);
+    if (!this.hrisWhitelist) {
+      throw new ForbiddenException('Layanan whitelist tidak tersedia.');
+    }
+    return this.hrisWhitelist.remove(tenantId, id);
   }
 }

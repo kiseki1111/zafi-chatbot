@@ -1,0 +1,251 @@
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { PrismaService } from '../../core/prisma/prisma.service';
+import { HrisService } from './hris.service';
+
+export const HR_MANAGER_PATTERN =
+  /\b(hr|hrd|human\s*resource|manager|manajer|direktur|admin|administrator|owner|executive)\b/i;
+
+export interface WhitelistItemDto {
+  id: string;
+  phone: string;
+  employeeName: string;
+  nik: string;
+  department: string;
+  position: string;
+  isRegisteredOnWa: boolean;
+  enabled: boolean;
+  note: string | null;
+  isHrOrManager: boolean;
+  lastActive: string;
+  lastActiveAt: string | null;
+  createdAt: string;
+}
+
+export interface WhitelistListResponse {
+  items: WhitelistItemDto[];
+  summary: {
+    total: number;
+    activeCount: number;
+    waVerifiedCount: number;
+    departmentsCount: number;
+  };
+}
+
+@Injectable()
+export class HrisWhitelistService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly hrisService: HrisService,
+  ) {}
+
+  normalizePhone(raw: string): string {
+    let clean = String(raw || '')
+      .replace(/@(c\.us|s\.whatsapp\.net|lid)$/i, '')
+      .replace(/\D/g, '');
+    if (clean.startsWith('0')) {
+      clean = '62' + clean.slice(1);
+    }
+    return clean;
+  }
+
+  private toDto(row: any): WhitelistItemDto {
+    const department = row.department || 'Operasional';
+    const position = row.position || 'Staf';
+    const isHrOrManager = HR_MANAGER_PATTERN.test(position) || HR_MANAGER_PATTERN.test(department);
+    const lastActive = row.lastActiveAt
+      ? new Date(row.lastActiveAt).toLocaleString('id-ID', {
+          day: '2-digit',
+          month: 'short',
+          hour: '2-digit',
+          minute: '2-digit',
+        })
+      : 'Terverifikasi Sistem';
+
+    return {
+      id: row.id,
+      phone: row.phone,
+      employeeName: row.name,
+      nik: row.nik || '-',
+      department,
+      position,
+      isRegisteredOnWa: Boolean(row.isRegisteredOnWa),
+      enabled: Boolean(row.enabled),
+      note: row.note ?? null,
+      isHrOrManager,
+      lastActive,
+      lastActiveAt: row.lastActiveAt ? new Date(row.lastActiveAt).toISOString() : null,
+      createdAt: row.createdAt ? new Date(row.createdAt).toISOString() : new Date().toISOString(),
+    };
+  }
+
+  async list(tenantId: string | null): Promise<WhitelistListResponse> {
+    if (!tenantId) {
+      return {
+        items: [],
+        summary: { total: 0, activeCount: 0, waVerifiedCount: 0, departmentsCount: 0 },
+      };
+    }
+
+    const rows = await this.prisma.hrisAssistantContact.findMany({
+      where: { tenantId },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const items = rows.map((r) => this.toDto(r));
+    const departments = new Set(items.map((i) => i.department).filter(Boolean));
+
+    return {
+      items,
+      summary: {
+        total: items.length,
+        activeCount: items.filter((i) => i.enabled).length,
+        waVerifiedCount: items.filter((i) => i.isRegisteredOnWa).length,
+        departmentsCount: departments.size,
+      },
+    };
+  }
+
+  async add(
+    tenantId: string | null,
+    body: {
+      phone: string;
+      name: string;
+      nik?: string;
+      department?: string;
+      position?: string;
+      isRegisteredOnWa?: boolean;
+      enabled?: boolean;
+      note?: string;
+    },
+  ): Promise<WhitelistItemDto> {
+    if (!tenantId) {
+      throw new BadRequestException('Tenant ID tidak ditemukan.');
+    }
+    const phone = this.normalizePhone(body?.phone);
+    const name = String(body?.name || '').trim();
+    if (!phone || phone.length < 9 || !name) {
+      throw new BadRequestException('Nomor WhatsApp dan nama wajib diisi.');
+    }
+
+    const noteVal = body?.note !== undefined ? body.note.trim() || null : undefined;
+
+    const saved = await this.prisma.hrisAssistantContact.upsert({
+      where: { tenantId_phone: { tenantId, phone } },
+      create: {
+        tenantId,
+        phone,
+        name,
+        nik: body?.nik?.trim() || null,
+        department: body?.department?.trim() || 'Operasional',
+        position: body?.position?.trim() || 'Staf',
+        isRegisteredOnWa: body?.isRegisteredOnWa ?? true,
+        enabled: body?.enabled ?? true,
+        note: noteVal ?? null,
+      },
+      update: {
+        name,
+        ...(body?.nik !== undefined ? { nik: body.nik?.trim() || null } : {}),
+        ...(body?.department !== undefined ? { department: body.department?.trim() || 'Operasional' } : {}),
+        ...(body?.position !== undefined ? { position: body.position?.trim() || 'Staf' } : {}),
+        ...(body?.isRegisteredOnWa !== undefined ? { isRegisteredOnWa: Boolean(body.isRegisteredOnWa) } : {}),
+        ...(body?.enabled !== undefined ? { enabled: Boolean(body.enabled) } : {}),
+        ...(noteVal !== undefined ? { note: noteVal } : {}),
+      },
+    });
+
+    return this.toDto(saved);
+  }
+
+  async syncFromHris(tenantId: string | null): Promise<WhitelistListResponse & { syncedCount: number }> {
+    if (!tenantId) {
+      throw new BadRequestException('Tenant ID tidak ditemukan.');
+    }
+
+    const hrisRes = await this.hrisService.getEmployeesList(tenantId);
+    const rawList: any[] = hrisRes?.data?.data || hrisRes?.data || [];
+    const employees = Array.isArray(rawList) ? rawList : [];
+
+    let syncedCount = 0;
+    for (const emp of employees) {
+      const phone = this.normalizePhone(emp?.phone || emp?.no_hp || '');
+      const name = String(emp?.name || emp?.nama_karyawan || '').trim();
+      if (!phone || phone.length < 9 || !name) continue;
+
+      const nik = emp?.nik ? String(emp.nik).trim() : null;
+      const department = String(emp?.department || emp?.departemen || 'Operasional').trim();
+      const position = String(emp?.position || emp?.jabatan || 'Staf').trim();
+
+      await this.prisma.hrisAssistantContact.upsert({
+        where: { tenantId_phone: { tenantId, phone } },
+        create: {
+          tenantId,
+          phone,
+          name,
+          nik,
+          department,
+          position,
+          isRegisteredOnWa: true,
+          enabled: true,
+        },
+        update: {
+          name,
+          nik,
+          department,
+          position,
+        },
+      });
+      syncedCount++;
+    }
+
+    const listData = await this.list(tenantId);
+    return { ...listData, syncedCount };
+  }
+
+  async toggle(
+    tenantId: string | null,
+    id: string,
+    enabled?: boolean,
+    note?: string,
+  ): Promise<WhitelistItemDto> {
+    if (!tenantId) {
+      throw new BadRequestException('Tenant ID tidak ditemukan.');
+    }
+    const existing = await this.prisma.hrisAssistantContact.findFirst({
+      where: { id, tenantId },
+    });
+    if (!existing) {
+      throw new NotFoundException('Kontak whitelist tidak ditemukan.');
+    }
+
+    const data: Record<string, any> = {};
+    if (enabled !== undefined) {
+      data.enabled = Boolean(enabled);
+    } else if (note === undefined) {
+      data.enabled = !existing.enabled;
+    }
+    if (note !== undefined) {
+      data.note = note.trim() || null;
+    }
+
+    const updated = await this.prisma.hrisAssistantContact.update({
+      where: { id: existing.id },
+      data,
+    });
+    return this.toDto(updated);
+  }
+
+  async remove(tenantId: string | null, id: string): Promise<{ deleted: true; id: string }> {
+    if (!tenantId) {
+      throw new BadRequestException('Tenant ID tidak ditemukan.');
+    }
+    const existing = await this.prisma.hrisAssistantContact.findFirst({
+      where: { id, tenantId },
+    });
+    if (!existing) {
+      throw new NotFoundException('Kontak whitelist tidak ditemukan.');
+    }
+
+    await this.prisma.hrisAssistantContact.delete({ where: { id: existing.id } });
+    return { deleted: true, id: existing.id };
+  }
+}

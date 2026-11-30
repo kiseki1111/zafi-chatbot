@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { HrisAssistantService } from './hris-assistant.service';
 import { HrisService } from './hris.service';
 import { OPENAI_CLIENT, OPENAI_MODEL } from '../../core/openai/openai.module';
+import { PrismaService } from '../../core/prisma/prisma.service';
 
 describe('HrisAssistantService (Per-Tenant AI Asisten HRD - Opsi B)', () => {
   let service: HrisAssistantService;
@@ -280,5 +281,118 @@ describe('HrisAssistantService (Per-Tenant AI Asisten HRD - Opsi B)', () => {
     const noAiRes = await noAiService.handleMessage('tenant-a', '628111@c.us', 'halo');
     expect(noAiRes.handled).toBe(true);
     expect(noAiRes.reply).toContain('belum dikonfigurasi');
+  });
+
+  describe('Penegakan Whitelist Nomor WA (dengan PrismaService)', () => {
+    let wlService: HrisAssistantService;
+    let mockPrisma: {
+      hrisAssistantContact: {
+        findFirst: jest.Mock;
+        update: jest.Mock;
+      };
+    };
+
+    beforeEach(async () => {
+      mockPrisma = {
+        hrisAssistantContact: {
+          findFirst: jest.fn(),
+          update: jest.fn().mockResolvedValue({}),
+        },
+      };
+      const module: TestingModule = await Test.createTestingModule({
+        providers: [
+          HrisAssistantService,
+          { provide: HrisService, useValue: mockHrisService },
+          { provide: OPENAI_CLIENT, useValue: mockOpenAI },
+          { provide: OPENAI_MODEL, useValue: 'gpt-4o-mini' },
+          { provide: PrismaService, useValue: mockPrisma },
+        ],
+      }).compile();
+      wlService = module.get<HrisAssistantService>(HrisAssistantService);
+    });
+
+    it('memblokir nomor yang tidak terdaftar di whitelist tanpa memanggil HRIS/OpenAI', async () => {
+      mockPrisma.hrisAssistantContact.findFirst.mockResolvedValueOnce(null);
+
+      const res = await wlService.handleMessage('tenant-a', '628999000@c.us', 'cek cuti');
+      expect(res.handled).toBe(false);
+      expect(res.blockedByWhitelist).toBe(true);
+      expect(res.reason).toContain('belum terdaftar');
+      expect(mockHrisService.lookupKaryawan).not.toHaveBeenCalled();
+      expect(mockOpenAI.chat.completions.create).not.toHaveBeenCalled();
+    });
+
+    it('memblokir nomor yang dinonaktifkan (enabled=false) di whitelist', async () => {
+      mockPrisma.hrisAssistantContact.findFirst.mockResolvedValueOnce({
+        id: 'wl-1',
+        phone: '6281649433281',
+        name: 'Alam Pratama',
+        nik: '261100001',
+        enabled: false,
+      });
+
+      const res = await wlService.handleMessage('tenant-a', '081649433281', 'cek cuti');
+      expect(res.handled).toBe(false);
+      expect(res.blockedByWhitelist).toBe(true);
+      expect(res.reason).toContain('dinonaktifkan');
+      expect(mockHrisService.lookupKaryawan).not.toHaveBeenCalled();
+    });
+
+    it('melayani nomor whitelist aktif dan mengembalikan toolCalls + employee', async () => {
+      mockPrisma.hrisAssistantContact.findFirst.mockResolvedValueOnce({
+        id: 'wl-1',
+        phone: '6281649433281',
+        name: 'Alam Pratama',
+        nik: '261100001',
+        enabled: true,
+      });
+      mockHrisService.lookupKaryawan.mockResolvedValueOnce({
+        success: true,
+        data: {
+          nik: '261100001',
+          name: 'Alam Pratama',
+          department: 'Human Resources',
+          position: 'HRD Manager',
+        },
+      });
+      mockHrisService.getCutiBalance.mockResolvedValueOnce({
+        success: true,
+        data: { sisa_cuti: 12 },
+      });
+      mockOpenAI.chat.completions.create
+        .mockResolvedValueOnce({
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [
+                  { id: 'tc-1', type: 'function', function: { name: 'cek_sisa_cuti', arguments: '{}' } },
+                ],
+              },
+            },
+          ],
+        })
+        .mockResolvedValueOnce({
+          choices: [{ message: { role: 'assistant', content: 'Sisa cuti Anda 12 hari.' } }],
+        });
+
+      const res = await wlService.handleMessage('tenant-a', '6281649433281@c.us', 'cek sisa cuti');
+      expect(res.handled).toBe(true);
+      expect(res.reply).toBe('Sisa cuti Anda 12 hari.');
+      expect(res.toolsUsed).toEqual(['cek_sisa_cuti']);
+      expect(res.toolCalls).toEqual([
+        {
+          name: 'cek_sisa_cuti',
+          params: {},
+          result: { success: true, data: { sisa_cuti: 12 } },
+          status: 'SUCCESS',
+        },
+      ]);
+      expect(res.employee?.isHrOrManager).toBe(true);
+      expect(mockPrisma.hrisAssistantContact.update).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { id: 'wl-1' } }),
+      );
+    });
   });
 });

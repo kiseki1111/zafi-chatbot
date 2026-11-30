@@ -132,13 +132,13 @@ export class WahaService implements OnApplicationBootstrap {
   async checkNumberExists(
     sessionName: string,
     phone: string,
-  ): Promise<{ exists: boolean; jid?: string; profileName?: string }> {
+  ): Promise<{ exists: boolean | null; checked?: boolean; reason?: string; message?: string; jid?: string; profileName?: string }> {
     try {
       const cleanPhone = (phone || '')
         .replace(/\D/g, '')
         .replace(/^0/, '62');
       if (!cleanPhone || cleanPhone.length < 8) {
-        return { exists: false };
+        return { exists: false, checked: true, message: 'Nomor telepon terlalu pendek' };
       }
 
       const contactId = `${cleanPhone}@c.us`;
@@ -153,24 +153,46 @@ export class WahaService implements OnApplicationBootstrap {
         if (res.data && typeof res.data.numberExists === 'boolean') {
           return {
             exists: res.data.numberExists,
+            checked: true,
             jid: res.data.chatId || contactId,
           };
         }
-      } catch {}
+      } catch (err: any) {
+        const status = err?.response?.status;
+        if (status === 404 || status === 422 || err?.code === 'ECONNREFUSED') {
+          return {
+            exists: null,
+            checked: false,
+            reason: 'SESSION_NOT_READY',
+            message: `Sesi WhatsApp (${sessionName}) belum terhubung atau tidak aktif untuk pengecekan nomor.`,
+          };
+        }
+      }
 
       // 2. Fallback via /api/contacts info hanya jika check-exists gagal/unsupported
       const contactData = await this.getContact(sessionName, contactId);
       if (contactData && (contactData.id || contactData.name || contactData.pushname)) {
         return {
           exists: true,
+          checked: true,
           jid: contactData.id || contactId,
           profileName: contactData.pushname || contactData.name,
         };
       }
 
-      return { exists: false };
+      return {
+        exists: null,
+        checked: false,
+        reason: 'WAHA_UNAVAILABLE',
+        message: 'Tidak dapat memverifikasi nomor ke server WhatsApp saat ini.',
+      };
     } catch {
-      return { exists: false };
+      return {
+        exists: null,
+        checked: false,
+        reason: 'WAHA_ERROR',
+        message: 'Terjadi gangguan saat memeriksa nomor ke server WhatsApp.',
+      };
     }
   }
 
@@ -295,7 +317,15 @@ export class WahaService implements OnApplicationBootstrap {
         },
       });
 
-      const payload: any = { name: sessionName };
+      // ponytail: default engine NOWEB (ringan, tanpa Chromium/Puppeteer)
+      const engine =
+        this.configService.get<string>('WAHA_ENGINE') ||
+        process.env.WAHA_ENGINE ||
+        'NOWEB';
+      const payload: any = {
+        name: sessionName,
+        engine,
+      };
 
       if (webhookUrls) {
         const urls = Array.isArray(webhookUrls) ? webhookUrls : [webhookUrls];

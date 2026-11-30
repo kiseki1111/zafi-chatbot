@@ -456,6 +456,7 @@ model Tenant {
   resourceGroups    ResourceGroup[]
   followUpConfig    FollowUpConfig?
   contacts          Contact[]
+  hrisAssistantContacts HrisAssistantContact[]
 
   @@map("tenants")
 }
@@ -506,4 +507,26 @@ model PlatformConfig {
   updatedAt DateTime @updatedAt @map("updated_at")
 
   @@map("platform_configs")
+}
+
+// --- WHITELIST NOMOR WA ASISTEN HR & FINANCE (per-tenant) ---
+model HrisAssistantContact {
+  id               String    @id @default(uuid())
+  tenantId         String    @map("tenant_id")
+  phone            String    @db.VarChar(20)
+  name             String    @db.VarChar(150)
+  nik              String?   @db.VarChar(50)
+  department       String?   @db.VarChar(100)
+  position         String?   @db.VarChar(100)
+  isRegisteredOnWa Boolean   @default(true) @map("is_registered_on_wa")
+  enabled          Boolean   @default(true)
+  note             String?   @db.Text
+  lastActiveAt     DateTime? @map("last_active_at")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, phone])
+  @@map("hris_assistant_contacts")
 }

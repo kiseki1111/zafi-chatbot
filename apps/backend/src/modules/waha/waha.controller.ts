@@ -517,7 +517,15 @@ export class WahaController implements OnApplicationBootstrap {
           where: { status: 'WORKING' },
           orderBy: { updatedAt: 'desc' },
         });
-        sessionName = anyWorking?.instanceName || 'zafi-property';
+        sessionName = anyWorking?.instanceName;
+      }
+      if (!sessionName) {
+        return {
+          exists: null,
+          checked: false,
+          reason: 'NO_ACTIVE_SESSION',
+          message: 'Belum ada sesi WhatsApp yang terhubung untuk memeriksa nomor.',
+        };
       }
     }
 
@@ -1084,7 +1092,7 @@ export class WahaController implements OnApplicationBootstrap {
             : message.to || message._data?.key?.remoteJid || null)
         : (realPhoneJid || message?.from);
 
-      // Jika nomor berupa LID (@lid), minta WAHA resolve ke nomor telepon asli (@c.us)
+      // Jika nomor berupa LID (@lid), minta WAHA resolve ke nomor telepon asli (@c.us / @s.whatsapp.net)
       if (rawNumber && rawNumber.includes('@lid') && sessionName) {
         try {
           const wahaContact = await this.wahaService.getContact(
@@ -1093,6 +1101,10 @@ export class WahaController implements OnApplicationBootstrap {
           );
           if (wahaContact?.id && !wahaContact.id.includes('@lid')) {
             rawNumber = wahaContact.id;
+          } else if (wahaContact?.number) {
+            rawNumber = `${String(wahaContact.number).replace(/\D/g, '')}@c.us`;
+          } else if (wahaContact?.phoneNumber) {
+            rawNumber = `${String(wahaContact.phoneNumber).replace(/\D/g, '')}@c.us`;
           }
         } catch {}
       }
@@ -1412,12 +1424,13 @@ export class WahaController implements OnApplicationBootstrap {
           text = `[Membalas pesan: "${quotedText}"]\n\n${text}`;
         }
 
-        const deliverableSender =
-          realPhoneJid && realPhoneJid.includes('@c.us')
-            ? realPhoneJid
-            : rawNumber && rawNumber.includes('@c.us')
-              ? rawNumber
-              : message.from;
+        const isPhoneJid = (jid?: string | null) =>
+          Boolean(jid && (jid.includes('@c.us') || jid.includes('@s.whatsapp.net')));
+        const deliverableSender = isPhoneJid(realPhoneJid)
+          ? realPhoneJid!
+          : isPhoneJid(rawNumber)
+            ? rawNumber!
+            : message.from;
         const sender = deliverableSender;
         const msgId = message.id?._serialized || message.id || 'unknown';
         // Hanya media gambar yang diteruskan ke mediaUrls Vision AI agar tidak crash saat menerima audio/video

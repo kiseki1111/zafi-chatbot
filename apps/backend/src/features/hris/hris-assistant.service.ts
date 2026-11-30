@@ -1,12 +1,30 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import type OpenAI from 'openai';
 import { OPENAI_CLIENT, OPENAI_MODEL } from '../../core/openai/openai.module';
+import { PrismaService } from '../../core/prisma/prisma.service';
 import { HrisService } from './hris.service';
+
+export interface HrisAssistantToolCall {
+  name: string;
+  params: Record<string, any>;
+  result: any;
+  status: 'SUCCESS' | 'ERROR';
+}
 
 export interface HrisAssistantReply {
   handled: boolean;
   reply?: string;
   toolsUsed?: string[];
+  toolCalls?: HrisAssistantToolCall[];
+  blockedByWhitelist?: boolean;
+  reason?: string;
+  employee?: {
+    nik: string;
+    name: string;
+    department: string;
+    position: string;
+    isHrOrManager: boolean;
+  };
 }
 
 interface EmployeeIdentity {
@@ -43,11 +61,21 @@ export class HrisAssistantService {
     private readonly hrisService: HrisService,
     @Optional() @Inject(OPENAI_CLIENT) private readonly openai: OpenAI | null = null,
     @Optional() @Inject(OPENAI_MODEL) private readonly model: string = 'gpt-4o-mini',
+    @Optional() private readonly prisma?: PrismaService,
   ) {}
 
   /** Normalisasi chatId WhatsApp menjadi nomor telepon bersih. */
   normalizePhone(chatIdOrPhone: string): string {
     return (chatIdOrPhone || '').replace(/@(c\.us|s\.whatsapp\.net|lid)$/i, '').trim();
+  }
+
+  /** Normalisasi nomor menjadi format kanonik 62xxx untuk pencocokan whitelist. */
+  canonicalPhone(chatIdOrPhone: string): string {
+    let clean = this.normalizePhone(chatIdOrPhone).replace(/\D/g, '');
+    if (clean.startsWith('0')) {
+      clean = '62' + clean.slice(1);
+    }
+    return clean;
   }
 
   async handleMessage(
@@ -65,8 +93,60 @@ export class HrisAssistantService {
       return { handled: false };
     }
 
+    // 0. Penegakan Whitelist Nomor WA (per-tenant)
+    let whitelistedContact: { id: string; phone: string; name: string; nik: string | null; enabled: boolean } | null =
+      null;
+    if (this.prisma?.hrisAssistantContact) {
+      const canonical = this.canonicalPhone(phone);
+      const candidates = Array.from(
+        new Set(
+          [
+            phone,
+            canonical,
+            canonical.startsWith('62') ? '0' + canonical.slice(2) : '',
+          ].filter(Boolean),
+        ),
+      );
+      whitelistedContact = await this.prisma.hrisAssistantContact.findFirst({
+        where: { tenantId, phone: { in: candidates } },
+        select: { id: true, phone: true, name: true, nik: true, enabled: true },
+      });
+
+      if (!whitelistedContact) {
+        this.logger.log(
+          `[HrisAssistant] Nomor ${canonical || phone} tidak terdaftar di whitelist tenant ${tenantId}, diabaikan.`,
+        );
+        return {
+          handled: false,
+          blockedByWhitelist: true,
+          reason: `Nomor +${canonical || phone} belum terdaftar di Whitelist Nomor WA.`,
+        };
+      }
+
+      if (!whitelistedContact.enabled) {
+        this.logger.log(
+          `[HrisAssistant] Nomor ${canonical || phone} dinonaktifkan di whitelist tenant ${tenantId}, diblokir.`,
+        );
+        return {
+          handled: false,
+          blockedByWhitelist: true,
+          reason: `Akses Asisten untuk nomor +${canonical || phone} (${whitelistedContact.name}) sedang dinonaktifkan di whitelist.`,
+        };
+      }
+
+      this.prisma.hrisAssistantContact
+        .update({ where: { id: whitelistedContact.id }, data: { lastActiveAt: new Date() } })
+        .catch(() => {});
+    }
+
     // 1. Verifikasi nomor pengirim ke HRIS milik tenant ini (resolusi SSO per-tenant)
-    const lookup = await this.hrisService.lookupKaryawan(tenantId, phone);
+    let lookup = await this.hrisService.lookupKaryawan(tenantId, phone);
+    if ((!lookup?.success || !lookup?.data) && whitelistedContact?.nik) {
+      const msg = String(lookup?.message || '');
+      if (!msg.toLowerCase().includes('belum dikonfigurasi')) {
+        lookup = await this.hrisService.lookupKaryawan(tenantId, undefined, whitelistedContact.nik);
+      }
+    }
     if (!lookup?.success || !lookup?.data) {
       const msg = String(lookup?.message || '');
       if (msg.toLowerCase().includes('belum dikonfigurasi')) {
@@ -90,6 +170,7 @@ export class HrisAssistantService {
       return {
         handled: true,
         reply: `Percakapan direset. Ada yang bisa saya bantu, ${employee.name}?`,
+        employee,
       };
     }
 
@@ -97,6 +178,7 @@ export class HrisAssistantService {
       return {
         handled: true,
         reply: 'Maaf, layanan AI Asisten HRD sedang belum dikonfigurasi.',
+        employee,
       };
     }
 
@@ -109,6 +191,7 @@ export class HrisAssistantService {
     ];
 
     const toolsUsed: string[] = [];
+    const toolCalls: HrisAssistantToolCall[] = [];
     let finalReply = '';
 
     try {
@@ -142,6 +225,12 @@ export class HrisAssistantService {
             args = {};
           }
           const result = await this.executeTool(tenantId, employee, fnName, args);
+          toolCalls.push({
+            name: fnName,
+            params: args,
+            result,
+            status: result?.success === false ? 'ERROR' : 'SUCCESS',
+          });
           messages.push({
             role: 'tool',
             tool_call_id: call.id,
@@ -154,6 +243,9 @@ export class HrisAssistantService {
       return {
         handled: true,
         reply: 'Maaf, terjadi gangguan saat memproses permintaan Anda. Silakan coba lagi sebentar.',
+        toolsUsed,
+        toolCalls,
+        employee,
       };
     }
 
@@ -167,7 +259,7 @@ export class HrisAssistantService {
       { role: 'assistant', content: finalReply },
     ]);
 
-    return { handled: true, reply: finalReply, toolsUsed };
+    return { handled: true, reply: finalReply, toolsUsed, toolCalls, employee };
   }
 
   private extractIdentity(data: any): EmployeeIdentity {

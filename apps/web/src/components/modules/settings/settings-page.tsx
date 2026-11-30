@@ -1045,7 +1045,10 @@ function KoneksiAsistenWATab() {
     setLoading(true);
     try {
       const query = user?.tenantId && user.role !== "superadmin" ? `?tenantId=${user.tenantId}` : "";
-      const res = await fetch(`/api/v1/waha/instances/db${query}`);
+      let res = await fetch(`/api/v1/waha/instances${query}`);
+      if (!res.ok) {
+        res = await fetch(`/api/v1/waha/instances/db${query}`);
+      }
       const data = await res.json();
       const list = Array.isArray(data?.data) ? data.data : (Array.isArray(data) ? data : []);
       setInstances(list);
@@ -1212,6 +1215,14 @@ function KoneksiAsistenWATab() {
   };
 
   const isOnline = assistantInstance && (assistantInstance.status === "WORKING" || assistantInstance.status === "CONNECTED");
+  const assistantPhone = assistantInstance
+    ? String(assistantInstance.phone || assistantInstance.me?.id || "")
+        .replace(/@(c\.us|s\.whatsapp\.net|lid)$/i, "")
+        .trim()
+    : "";
+  const assistantProfileName = assistantInstance
+    ? assistantInstance.profileName || assistantInstance.me?.pushName || ""
+    : "";
 
   return (
     <div className="space-y-4">
@@ -1251,7 +1262,9 @@ function KoneksiAsistenWATab() {
                 <div>
                   <p className="text-[11px] text-muted-foreground">Nomor WhatsApp Terhubung:</p>
                   <p className="text-base font-bold font-mono text-foreground mt-0.5">
-                    +{assistantInstance.phone || "Nomor Aktif"} {assistantInstance.profileName ? `(${assistantInstance.profileName})` : ""}
+                    {assistantPhone
+                      ? `+${assistantPhone}${assistantProfileName ? ` (${assistantProfileName})` : ""}`
+                      : `Terhubung${assistantProfileName ? ` (${assistantProfileName})` : ""}`}
                   </p>
                   <p className="text-[11px] text-muted-foreground mt-1">
                     Nama Sesi: <code className="font-mono bg-muted px-1 rounded">{assistantInstance.instanceName}</code>

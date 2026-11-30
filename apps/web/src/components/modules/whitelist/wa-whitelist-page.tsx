@@ -1,12 +1,13 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import {
   Dialog,
   DialogContent,
@@ -25,8 +26,16 @@ import {
   XCircle,
   Trash2,
   Loader2,
+  Pencil,
+  Wifi,
+  WifiOff,
+  Clock,
+  Users,
+  AlertTriangle,
 } from "lucide-react";
 import { toast } from "sonner";
+import { useAppStore } from "@/lib/app-store";
+import { useAuthStore } from "@/lib/auth-store";
 
 interface WhitelistItem {
   id: string;
@@ -34,79 +43,106 @@ interface WhitelistItem {
   employeeName: string;
   nik: string;
   department: string;
-  position: string; // Text biasa (Jabatan)
+  position: string;
   isRegisteredOnWa: boolean;
   enabled: boolean;
+  note: string | null;
+  isHrOrManager?: boolean;
   lastActive: string;
+  lastActiveAt?: string | null;
 }
 
-// ponytail: mapping data karyawan HRIS ke format whitelist, dipakai saat mount & sync manual
-function mapHrisToWhitelist(list: any[]): WhitelistItem[] {
-  return list
-    .filter((k: any) => Boolean(k.phone || k.no_hp))
-    .map((k: any, i: number) => {
-      const raw = k.phone || k.no_hp || "";
-      const clean = raw.startsWith("0") ? "62" + raw.slice(1) : raw.replace(/\D/g, "");
-      return {
-        id: `wl-hris-${k.nik || i}`,
-        phone: clean,
-        employeeName: k.name || k.nama_karyawan,
-        nik: k.nik,
-        department: k.department || "Operasional",
-        position: k.position || "Staf",
-        isRegisteredOnWa: true,
-        enabled: true,
-        lastActive: "Terverifikasi Sistem",
-      };
-    });
-}
-
-// ponytail: tanpa data mockup, data diisi via sync API HRIS atau input manual
 export function WaWhitelistPage() {
+  const { setView } = useAppStore();
+  const { user } = useAuthStore();
+
   const [whitelist, setWhitelist] = useState<WhitelistItem[]>([]);
   const [search, setSearch] = useState("");
   const [isSyncing, setIsSyncing] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
+  const [assistantSession, setAssistantSession] = useState<{
+    name: string;
+    status: string;
+  } | null>(null);
 
-  // ponytail: sinkronkan daftar kontak & karyawan real-time dari HRIS
+  const loadWhitelist = async () => {
+    setIsLoading(true);
+    try {
+      const res = await fetch("/api/v1/hris/whitelist");
+      if (!res.ok) return;
+      const json = await res.json();
+      const payload = json?.data ?? json;
+      const items = Array.isArray(payload?.items)
+        ? payload.items
+        : Array.isArray(payload)
+          ? payload
+          : [];
+      setWhitelist(items);
+    } catch {
+      // ignore initial load error
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const loadAssistantSession = async () => {
+    try {
+      const tenantQuery = user?.tenantId ? `?tenantId=${user.tenantId}` : "";
+      const res = await fetch(`/api/v1/waha/instances${tenantQuery}`);
+      if (!res.ok) return;
+      const json = await res.json();
+      const list: any[] = Array.isArray(json?.data)
+        ? json.data
+        : Array.isArray(json)
+          ? json
+          : [];
+      const found = list.find((s) => String(s?.name || "").startsWith("asisten-"));
+      if (found) {
+        setAssistantSession({
+          name: found.name,
+          status: String(found.status || "offline").toLowerCase(),
+        });
+      }
+    } catch {
+      // ignore session status fetch error
+    }
+  };
+
   useEffect(() => {
-    fetch("/api/v1/hris/karyawan/list")
-      .then((res) => res.json())
-      .then((json) => {
-        const list = json?.data?.data || json?.data || [];
-        if (Array.isArray(list) && list.length > 0) {
-          const mapped = mapHrisToWhitelist(list);
-          if (mapped.length > 0) setWhitelist(mapped);
-        }
-      })
-      .catch(() => null);
-  }, []);
+    loadWhitelist();
+    loadAssistantSession();
+  }, [user?.tenantId]);
 
   // Modal Tambah Nomor Whitelist State
   const [isAddOpen, setIsAddOpen] = useState(false);
   const [addForm, setAddForm] = useState({
     name: "",
-    nik: "",
     phone: "",
-    department: "Teknologi & IT",
-    position: "", // Text biasa (Jabatan)
+    position: "",
+    note: "",
   });
+
+  // Modal Edit Note State
+  const [editingNoteItem, setEditingNoteItem] = useState<WhitelistItem | null>(null);
+  const [noteDraft, setNoteDraft] = useState("");
+  const [savingNote, setSavingNote] = useState(false);
 
   // Real-time live check di dalam Modal
   const [modalChecking, setModalChecking] = useState(false);
   const [modalWaStatus, setModalWaStatus] = useState<{
     checked: boolean;
-    exists: boolean;
+    exists: boolean | null;
     message?: string;
   } | null>(null);
+  const [confirmUnverifiedOpen, setConfirmUnverifiedOpen] = useState(false);
+  const [isSavingAdd, setIsSavingAdd] = useState(false);
 
-  // Normalisasi nomor telepon ke format internasional (62xxx)
   const sanitizeNumber = (num: string) => {
     let clean = num.replace(/\D/g, "");
     if (clean.startsWith("0")) clean = "62" + clean.slice(1);
     return clean;
   };
 
-  // Fungsi pengecekan langsung ke server WAHA
   const triggerLiveCheck = async (rawPhone: string) => {
     const clean = sanitizeNumber(rawPhone);
     if (!clean || clean.length < 9) {
@@ -126,6 +162,16 @@ export function WaWhitelistPage() {
       if (res.ok) {
         const json = await res.json();
         const payload = json?.data !== undefined ? json.data : json;
+        if (payload?.checked === false || payload?.exists === null) {
+          setModalWaStatus({
+            checked: false,
+            exists: null,
+            message:
+              payload?.message ||
+              "Sesi WhatsApp belum terhubung — pengecekan dilewati, nomor tetap dapat disimpan.",
+          });
+          return;
+        }
         const isExists = Boolean(payload?.exists);
         setModalWaStatus({
           checked: true,
@@ -136,23 +182,22 @@ export function WaWhitelistPage() {
         });
       } else {
         setModalWaStatus({
-          checked: true,
-          exists: false,
-          message: "Tidak terdaftar di WhatsApp",
+          checked: false,
+          exists: null,
+          message: "Pengecekan WA tidak tersedia saat ini — nomor tetap dapat disimpan.",
         });
       }
     } catch {
       setModalWaStatus({
-        checked: true,
-        exists: false,
-        message: "Gagal terhubung ke server WhatsApp atau nomor tidak valid",
+        checked: false,
+        exists: null,
+        message: "Server WhatsApp tidak merespons — nomor tetap dapat disimpan.",
       });
     } finally {
       setModalChecking(false);
     }
   };
 
-  // Auto-check otomatis saat user selesai mengetik nomor HP (10 - 15 digit)
   const checkTimerRef = useRef<any>(null);
   useEffect(() => {
     if (!isAddOpen) {
@@ -169,77 +214,164 @@ export function WaWhitelistPage() {
     if (checkTimerRef.current) clearTimeout(checkTimerRef.current);
     checkTimerRef.current = setTimeout(() => {
       triggerLiveCheck(clean);
-    }, 250); // Cepat (250ms), tanpa delay lama
+    }, 250);
 
     return () => {
       if (checkTimerRef.current) clearTimeout(checkTimerRef.current);
     };
   }, [addForm.phone, isAddOpen]);
 
-  const handleToggle = (id: string) => {
+  const handleToggle = async (id: string) => {
+    const target = whitelist.find((item) => item.id === id);
+    if (!target) return;
+    const nextEnabled = !target.enabled;
+
     setWhitelist((prev) =>
-      prev.map((item) =>
-        item.id === id ? { ...item, enabled: !item.enabled } : item
-      )
+      prev.map((item) => (item.id === id ? { ...item, enabled: nextEnabled } : item))
     );
-    toast.success("Status whitelist diperbarui");
+
+    try {
+      const res = await fetch(`/api/v1/hris/whitelist/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: nextEnabled }),
+      });
+      if (!res.ok) throw new Error("Gagal mengubah status");
+      toast.success(
+        nextEnabled
+          ? `${target.employeeName} diizinkan mengakses Asisten`
+          : `${target.employeeName} diblokir dari Asisten`
+      );
+    } catch {
+      setWhitelist((prev) =>
+        prev.map((item) => (item.id === id ? { ...item, enabled: !nextEnabled } : item))
+      );
+      toast.error("Gagal memperbarui status whitelist");
+    }
   };
 
-  const handleDelete = (id: string) => {
+  const handleDelete = async (id: string) => {
+    const previous = whitelist;
     setWhitelist((prev) => prev.filter((item) => item.id !== id));
-    toast.success("Nomor dihapus dari whitelist");
+    try {
+      const res = await fetch(`/api/v1/hris/whitelist/${id}`, { method: "DELETE" });
+      if (!res.ok) throw new Error("Gagal menghapus");
+      toast.success("Nomor dihapus dari whitelist");
+    } catch {
+      setWhitelist(previous);
+      toast.error("Gagal menghapus nomor dari whitelist");
+    }
   };
 
-  const handleAddSubmit = (e: React.FormEvent) => {
+  const performSaveWhitelist = async () => {
+    const clean = sanitizeNumber(addForm.phone);
+    if (!clean || !addForm.name || !addForm.position) return;
+    const isWa = modalWaStatus?.exists === false ? false : true;
+
+    setIsSavingAdd(true);
+    try {
+      const res = await fetch("/api/v1/hris/whitelist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          phone: clean,
+          name: addForm.name,
+          position: addForm.position,
+          note: addForm.note.trim() || undefined,
+          isRegisteredOnWa: isWa,
+          enabled: true,
+        }),
+      });
+      if (!res.ok) throw new Error("Gagal menyimpan whitelist");
+      const json = await res.json();
+      const saved: WhitelistItem = json?.data ?? json;
+      setWhitelist((prev) => {
+        const withoutDup = prev.filter((p) => p.id !== saved.id && p.phone !== saved.phone);
+        return [saved, ...withoutDup];
+      });
+      setConfirmUnverifiedOpen(false);
+      setIsAddOpen(false);
+      setAddForm({
+        name: "",
+        phone: "",
+        position: "",
+        note: "",
+      });
+      setModalWaStatus(null);
+      toast.success(`+${clean} (${addForm.name}) berhasil disimpan ke whitelist!`);
+    } catch {
+      toast.error("Gagal menambahkan nomor ke whitelist");
+    } finally {
+      setIsSavingAdd(false);
+    }
+  };
+
+  const handleAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const clean = sanitizeNumber(addForm.phone);
     if (!clean || !addForm.name || !addForm.position) {
-      toast.error("Nama, nomor WhatsApp, dan jabatan wajib diisi");
+      toast.error("Nomor WhatsApp, nama, dan jabatan wajib diisi");
       return;
     }
 
-    if (modalWaStatus && !modalWaStatus.exists) {
-      const confirmAdd = window.confirm(
-        `Nomor +${clean} terdeteksi TIDAK terdaftar di WhatsApp. Apakah Anda yakin tetap ingin menyimpannya?`
-      );
-      if (!confirmAdd) return;
+    if (modalWaStatus?.checked && modalWaStatus.exists === false) {
+      setConfirmUnverifiedOpen(true);
+      return;
     }
 
-    const isWa = modalWaStatus ? modalWaStatus.exists : true;
-
-    const newItem: WhitelistItem = {
-      id: "wl-" + Date.now(),
-      phone: clean,
-      employeeName: addForm.name,
-      nik: addForm.nik || `EMP-${Date.now().toString().slice(-4)}`,
-      department: addForm.department,
-      position: addForm.position, // Jabatan yang dimasukkan
-      isRegisteredOnWa: isWa,
-      enabled: true,
-      lastActive: "Baru didaftarkan",
-    };
-
-    setWhitelist((prev) => [newItem, ...prev]);
-    setIsAddOpen(false);
-    setAddForm({
-      name: "",
-      nik: "",
-      phone: "",
-      department: "Teknologi & IT",
-      position: "",
-    });
-    setModalWaStatus(null);
-    toast.success(`+${clean} (${addForm.name} - ${addForm.position}) berhasil ditambahkan ke whitelist!`);
+    await performSaveWhitelist();
   };
 
-  const filtered = whitelist.filter(
-    (w) =>
-      w.employeeName.toLowerCase().includes(search.toLowerCase()) ||
+  const handleSaveNote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingNoteItem) return;
+    setSavingNote(true);
+    try {
+      const res = await fetch(`/api/v1/hris/whitelist/${editingNoteItem.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ note: noteDraft }),
+      });
+      if (!res.ok) throw new Error("Gagal menyimpan catatan");
+      const json = await res.json();
+      const updated: WhitelistItem = json?.data ?? json;
+      setWhitelist((prev) =>
+        prev.map((item) => (item.id === editingNoteItem.id ? { ...item, note: updated.note } : item))
+      );
+      setEditingNoteItem(null);
+      toast.success("Catatan whitelist diperbarui");
+    } catch {
+      toast.error("Gagal memperbarui catatan");
+    } finally {
+      setSavingNote(false);
+    }
+  };
+
+  const filtered = whitelist.filter((w) => {
+    const q = search.toLowerCase();
+    return (
+      w.employeeName.toLowerCase().includes(q) ||
       w.phone.includes(search) ||
-      w.department.toLowerCase().includes(search.toLowerCase()) ||
-      w.position.toLowerCase().includes(search.toLowerCase()) ||
-      w.nik.toLowerCase().includes(search.toLowerCase())
-  );
+      w.position.toLowerCase().includes(q) ||
+      (w.note || "").toLowerCase().includes(q)
+    );
+  });
+
+  const activeCount = useMemo(() => whitelist.filter((w) => w.enabled).length, [whitelist]);
+  const hrCount = useMemo(() => whitelist.filter((w) => w.isHrOrManager).length, [whitelist]);
+  const staffCount = whitelist.length - hrCount;
+
+  const latestAccess = useMemo(() => {
+    const withTime = whitelist
+      .filter((w) => w.lastActiveAt)
+      .sort(
+        (a, b) =>
+          new Date(b.lastActiveAt!).getTime() - new Date(a.lastActiveAt!).getTime()
+      );
+    return withTime[0] || null;
+  }, [whitelist]);
+
+  const isWaConnected = assistantSession?.status === "working";
 
   return (
     <div className="space-y-6">
@@ -247,7 +379,7 @@ export function WaWhitelistPage() {
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-foreground flex items-center gap-2.5">
-            <ShieldCheck className="h-6 w-6 text-purple-600" />
+            <ShieldCheck className="h-6 w-6 text-emerald-600" />
             Whitelist Nomor WhatsApp (Asisten)
           </h1>
           <p className="text-sm text-muted-foreground mt-1">
@@ -261,13 +393,15 @@ export function WaWhitelistPage() {
             onClick={async () => {
               setIsSyncing(true);
               try {
-                const res = await fetch("/api/v1/hris/karyawan/list");
+                const res = await fetch("/api/v1/hris/whitelist/sync", { method: "POST" });
                 const json = await res.json();
-                const list = json?.data?.data || json?.data || [];
-                const mapped = Array.isArray(list) ? mapHrisToWhitelist(list) : [];
-                if (mapped.length > 0) {
-                  setWhitelist(mapped);
-                  toast.success(`${mapped.length} nomor karyawan berhasil disinkronkan ke whitelist!`);
+                const payload = json?.data ?? json;
+                const items = Array.isArray(payload?.items) ? payload.items : [];
+                if (items.length > 0) {
+                  setWhitelist(items);
+                  toast.success(
+                    `${payload?.syncedCount ?? items.length} nomor karyawan berhasil disinkronkan ke whitelist!`
+                  );
                 } else {
                   toast.error("Tidak ada data karyawan dengan nomor WhatsApp dari HRIS.");
                 }
@@ -289,59 +423,104 @@ export function WaWhitelistPage() {
               setModalWaStatus(null);
               setIsAddOpen(true);
             }}
-            className="gap-1.5 text-xs bg-purple-600 hover:bg-purple-700 text-white"
+            className="gap-1.5 text-xs"
           >
             <Plus className="h-3.5 w-3.5" /> Tambah Nomor
           </Button>
         </div>
       </div>
 
-      {/* KPI Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+      {/* Useful Info Cards (3 focused cards) */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         <Card className="bg-card/50 shadow-xs">
-          <CardContent className="p-4">
-            <p className="text-xs text-muted-foreground font-medium">Nomor Terdaftar</p>
-            <p className="text-xl font-bold text-foreground mt-1">{whitelist.length} Nomor</p>
+          <CardContent className="p-4 flex items-start justify-between gap-3">
+            <div>
+              <p className="text-xs text-muted-foreground font-medium">Akses Asisten Aktif</p>
+              <p className="text-xl font-bold text-foreground mt-1">
+                {activeCount}{" "}
+                <span className="text-sm font-normal text-muted-foreground">
+                  / {whitelist.length} Nomor
+                </span>
+              </p>
+              <p className="text-[11px] text-muted-foreground mt-1">
+                {hrCount} HR/Manager · {staffCount} Staf
+              </p>
+            </div>
+            <div className="h-9 w-9 rounded-lg bg-emerald-500/10 text-emerald-600 flex items-center justify-center shrink-0">
+              <Users className="h-4 w-4" />
+            </div>
           </CardContent>
         </Card>
+
         <Card className="bg-card/50 shadow-xs">
-          <CardContent className="p-4">
-            <p className="text-xs text-muted-foreground font-medium">Whitelist Aktif</p>
-            <p className="text-xl font-bold text-emerald-600 mt-1">
-              {whitelist.filter((w) => w.enabled).length} Aktif
-            </p>
+          <CardContent className="p-4 flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-xs text-muted-foreground font-medium">Koneksi WA Asisten</p>
+              <p
+                className={`text-base font-bold mt-1 flex items-center gap-1.5 ${
+                  isWaConnected ? "text-emerald-600" : "text-amber-600"
+                }`}
+              >
+                {isWaConnected ? "Terhubung (Online)" : "Belum Terhubung"}
+              </p>
+              <p className="text-[11px] text-muted-foreground mt-1 truncate">
+                {isWaConnected
+                  ? `Sesi: ${assistantSession?.name}`
+                  : "Scan QR Asisten di Pengaturan agar WA aktif"}
+              </p>
+            </div>
+            {isWaConnected ? (
+              <div className="h-9 w-9 rounded-lg bg-emerald-500/10 text-emerald-600 flex items-center justify-center shrink-0">
+                <Wifi className="h-4 w-4" />
+              </div>
+            ) : (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setView("settings")}
+                className="h-8 text-[11px] shrink-0 gap-1"
+              >
+                <WifiOff className="h-3.5 w-3.5 text-amber-600" />
+                Hubungkan
+              </Button>
+            )}
           </CardContent>
         </Card>
+
         <Card className="bg-card/50 shadow-xs">
-          <CardContent className="p-4">
-            <p className="text-xs text-muted-foreground font-medium">WhatsApp Tervalidasi</p>
-            <p className="text-xl font-bold text-blue-600 mt-1">
-              {whitelist.filter((w) => w.isRegisteredOnWa).length} / {whitelist.length}
-            </p>
-          </CardContent>
-        </Card>
-        <Card className="bg-card/50 shadow-xs">
-          <CardContent className="p-4">
-            <p className="text-xs text-muted-foreground font-medium">Departemen Tercover</p>
-            <p className="text-xl font-bold text-purple-600 mt-1">5 Divisi</p>
+          <CardContent className="p-4 flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-xs text-muted-foreground font-medium">Aktivitas Terakhir</p>
+              <p className="text-base font-bold text-foreground mt-1 truncate">
+                {latestAccess ? latestAccess.employeeName : "Belum Ada Akses"}
+              </p>
+              <p className="text-[11px] text-muted-foreground mt-1 truncate">
+                {latestAccess
+                  ? `${latestAccess.lastActive} (+${latestAccess.phone})`
+                  : "Menunggu pesan pertama dari whitelist"}
+              </p>
+            </div>
+            <div className="h-9 w-9 rounded-lg bg-emerald-500/10 text-emerald-600 flex items-center justify-center shrink-0">
+              <Clock className="h-4 w-4" />
+            </div>
           </CardContent>
         </Card>
       </div>
 
-      {/* Whitelist Table */}
+      {/* Whitelist Table (Ringkas: Nomor WA, Nama, Jabatan, Terakhir Akses, Note, Aksi) */}
       <Card className="border border-border/80 shadow-xs overflow-hidden">
         <div className="p-4 border-b border-border/60 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
           <div className="relative flex-1 max-w-sm">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
             <Input
-              placeholder="Cari nama, NIK, jabatan, atau nomor WhatsApp..."
+              placeholder="Cari nomor WhatsApp, nama, jabatan, atau note..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="pl-9 text-xs"
             />
           </div>
           <div className="text-xs text-muted-foreground">
-            Menampilkan <strong>{filtered.length}</strong> nomor terverifikasi
+            Menampilkan <strong>{filtered.length}</strong> nomor
           </div>
         </div>
 
@@ -350,79 +529,100 @@ export function WaWhitelistPage() {
             <thead className="bg-muted/50 border-b border-border/60 text-muted-foreground font-medium">
               <tr>
                 <th className="py-3 px-4">Nomor WhatsApp</th>
-                <th className="py-3 px-4">Pemilik (Karyawan)</th>
-                <th className="py-3 px-4">Status WhatsApp</th>
-                <th className="py-3 px-4">Jabatan / Posisi</th>
-                <th className="py-3 px-4">Izin Whitelist</th>
+                <th className="py-3 px-4">Nama</th>
+                <th className="py-3 px-4">Jabatan</th>
                 <th className="py-3 px-4">Terakhir Akses</th>
+                <th className="py-3 px-4">Note</th>
                 <th className="py-3 px-4 text-right">Aksi</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border/60">
-              {filtered.map((w) => (
-                <tr key={w.id} className="hover:bg-muted/30 transition-colors">
-                  <td className="py-3 px-4">
-                    <span className="font-mono font-semibold text-foreground">+{w.phone}</span>
-                  </td>
-
-                  <td className="py-3 px-4">
-                    <div>
-                      <p className="font-semibold text-foreground">{w.employeeName}</p>
-                      <p className="text-[11px] text-muted-foreground font-mono">
-                        {w.nik} • {w.department}
-                      </p>
-                    </div>
-                  </td>
-
-                  <td className="py-3 px-4">
-                    {w.isRegisteredOnWa ? (
-                      <span className="inline-flex items-center gap-1 text-[11px] text-emerald-600 font-medium">
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        WhatsApp Aktif
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 text-[11px] text-rose-500 font-medium">
-                        <XCircle className="h-3.5 w-3.5" />
-                        Tidak Terdaftar
-                      </span>
-                    )}
-                  </td>
-
-                  <td className="py-3 px-4">
-                    <span className="font-medium text-foreground bg-muted/60 px-2 py-0.5 rounded border border-border/50 text-[11px]">
-                      {w.position}
-                    </span>
-                  </td>
-
-                  <td className="py-3 px-4">
-                    <div className="flex items-center gap-2">
-                      <Switch
-                        checked={w.enabled}
-                        onCheckedChange={() => handleToggle(w.id)}
-                      />
-                      <span className={`text-[11px] ${w.enabled ? "text-emerald-600 font-medium" : "text-muted-foreground"}`}>
-                        {w.enabled ? "Diizinkan" : "Diblokir"}
-                      </span>
-                    </div>
-                  </td>
-
-                  <td className="py-3 px-4 text-muted-foreground font-mono text-[11px]">
-                    {w.lastActive}
-                  </td>
-
-                  <td className="py-3 px-4 text-right">
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-7 w-7 text-muted-foreground hover:text-destructive"
-                      onClick={() => handleDelete(w.id)}
-                      title="Hapus dari Whitelist"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
+              {isLoading ? (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-muted-foreground">
+                    Memuat daftar whitelist...
                   </td>
                 </tr>
-              ))}
+              ) : filtered.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-muted-foreground">
+                    Belum ada nomor di whitelist. Klik &ldquo;Sinkron Data Karyawan&rdquo; atau &ldquo;Tambah Nomor&rdquo;.
+                  </td>
+                </tr>
+              ) : (
+                filtered.map((w) => (
+                  <tr key={w.id} className="hover:bg-muted/30 transition-colors">
+                    <td className="py-3 px-4">
+                      <span className="font-mono font-semibold text-foreground">+{w.phone}</span>
+                    </td>
+
+                    <td className="py-3 px-4">
+                      <p className="font-semibold text-foreground">{w.employeeName}</p>
+                    </td>
+
+                    <td className="py-3 px-4">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="font-medium text-foreground bg-muted/60 px-2 py-0.5 rounded border border-border/50 text-[11px]">
+                          {w.position}
+                        </span>
+                        {w.isHrOrManager && (
+                          <Badge variant="default" className="text-[9px] px-1.5 py-0">
+                            HR/Mgr
+                          </Badge>
+                        )}
+                      </div>
+                    </td>
+
+                    <td className="py-3 px-4 text-muted-foreground font-mono text-[11px]">
+                      {w.lastActive}
+                    </td>
+
+                    <td className="py-3 px-4 max-w-[240px]">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`text-[11px] truncate ${
+                            w.note ? "text-foreground" : "text-muted-foreground/60 italic"
+                          }`}
+                          title={w.note || undefined}
+                        >
+                          {w.note || "—"}
+                        </span>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-6 w-6 text-muted-foreground hover:text-foreground shrink-0"
+                          onClick={() => {
+                            setEditingNoteItem(w);
+                            setNoteDraft(w.note || "");
+                          }}
+                          title="Edit Note"
+                        >
+                          <Pencil className="h-3 w-3" />
+                        </Button>
+                      </div>
+                    </td>
+
+                    <td className="py-3 px-4 text-right">
+                      <div className="inline-flex items-center justify-end gap-2">
+                        <Switch
+                          checked={w.enabled}
+                          onCheckedChange={() => handleToggle(w.id)}
+                          aria-label={`Toggle izin ${w.employeeName}`}
+                        />
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                          onClick={() => handleDelete(w.id)}
+                          title="Hapus dari Whitelist"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>
@@ -440,7 +640,6 @@ export function WaWhitelistPage() {
             </DialogHeader>
 
             <div className="space-y-3.5 py-3 text-xs">
-              {/* Nomor WhatsApp + Live WAHA Checker Feedback */}
               <div className="space-y-1.5">
                 <Label className="text-xs">Nomor WhatsApp</Label>
                 <div className="flex gap-2">
@@ -468,30 +667,37 @@ export function WaWhitelistPage() {
                     disabled={modalChecking || !addForm.phone.trim()}
                     className="text-xs shrink-0 h-9"
                   >
-                    {modalChecking ? <Loader2 className="h-3.5 w-3.5 animate-spin text-purple-600" /> : "Cek WA"}
+                    {modalChecking ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-600" />
+                    ) : (
+                      "Cek WA"
+                    )}
                   </Button>
                 </div>
 
-                {/* Status pengecekan live di bawah input nomor */}
                 {modalChecking && (
                   <p className="text-[11px] text-muted-foreground flex items-center gap-1.5 pt-0.5">
-                    <Loader2 className="h-3 w-3 animate-spin text-purple-600 shrink-0" />
+                    <Loader2 className="h-3 w-3 animate-spin text-emerald-600 shrink-0" />
                     Memeriksa ke server WhatsApp...
                   </p>
                 )}
 
-                {!modalChecking && modalWaStatus?.checked && (
+                {!modalChecking && modalWaStatus && (
                   <div
-                    className={`flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1.5 rounded-md border mt-1 animate-in fade-in ${
-                      modalWaStatus.exists
+                    className={`flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-1.5 rounded-md border mt-1 animate-in fade-in ${
+                      modalWaStatus.exists === true
                         ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/30"
-                        : "bg-rose-500/10 text-rose-700 dark:text-rose-400 border-rose-500/30"
+                        : modalWaStatus.exists === false
+                          ? "bg-rose-500/10 text-rose-700 dark:text-rose-400 border-rose-500/30"
+                          : "bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/30"
                     }`}
                   >
-                    {modalWaStatus.exists ? (
+                    {modalWaStatus.exists === true ? (
                       <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
-                    ) : (
+                    ) : modalWaStatus.exists === false ? (
                       <XCircle className="h-3.5 w-3.5 text-rose-600 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="h-3.5 w-3.5 text-amber-600 shrink-0" />
                     )}
                     <span>{modalWaStatus.message}</span>
                   </div>
@@ -499,9 +705,9 @@ export function WaWhitelistPage() {
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs">Nama Karyawan</Label>
+                <Label className="text-xs">Nama</Label>
                 <Input
-                  placeholder="Nama lengkap staf"
+                  placeholder="Nama lengkap karyawan"
                   value={addForm.name}
                   onChange={(e) => setAddForm({ ...addForm, name: e.target.value })}
                   className="text-xs"
@@ -509,42 +715,24 @@ export function WaWhitelistPage() {
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1.5">
-                  <Label className="text-xs">NIK</Label>
-                  <Input
-                    placeholder="Contoh: IT-2024-01"
-                    value={addForm.nik}
-                    onChange={(e) => setAddForm({ ...addForm, nik: e.target.value })}
-                    className="text-xs font-mono"
-                  />
-                </div>
-
-                <div className="space-y-1.5">
-                  <Label className="text-xs">Departemen</Label>
-                  <select
-                    value={addForm.department}
-                    onChange={(e) => setAddForm({ ...addForm, department: e.target.value })}
-                    className="w-full text-xs rounded-md border border-input bg-background px-3 py-2"
-                  >
-                    <option value="Teknologi & IT">Teknologi & IT</option>
-                    <option value="HRD">HRD</option>
-                    <option value="Keuangan & Akuntansi">Keuangan & Akuntansi</option>
-                    <option value="Operasional">Operasional</option>
-                    <option value="Direksi">Direksi</option>
-                  </select>
-                </div>
-              </div>
-
-              {/* Jabatan / Posisi sebagai input text biasa (Bukan Dropdown) */}
               <div className="space-y-1.5">
-                <Label className="text-xs">Jabatan / Posisi</Label>
+                <Label className="text-xs">Jabatan</Label>
                 <Input
-                  placeholder="Contoh: Senior Accountant, HR Operations Lead, Staff IT, dll"
+                  placeholder="Contoh: HRD Manager, Senior Accountant, Staff IT"
                   value={addForm.position}
                   onChange={(e) => setAddForm({ ...addForm, position: e.target.value })}
                   className="text-xs"
                   required
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-xs">Note (Opsional)</Label>
+                <Textarea
+                  placeholder="Catatan tambahan, misal: PIC approval cuti cabang Jakarta"
+                  value={addForm.note}
+                  onChange={(e) => setAddForm({ ...addForm, note: e.target.value })}
+                  className="text-xs min-h-[70px] resize-none"
                 />
               </div>
             </div>
@@ -553,8 +741,82 @@ export function WaWhitelistPage() {
               <Button type="button" variant="outline" size="sm" onClick={() => setIsAddOpen(false)}>
                 Batal
               </Button>
-              <Button type="submit" size="sm" className="bg-purple-600 hover:bg-purple-700 text-white">
+              <Button type="submit" size="sm">
                 Simpan ke Whitelist
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Modal Konfirmasi In-App jika nomor tidak terdaftar di WhatsApp */}
+      <Dialog open={confirmUnverifiedOpen} onOpenChange={setConfirmUnverifiedOpen}>
+        <DialogContent className="sm:max-w-[400px]">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base">
+              <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />
+              Nomor Tidak Terdaftar di WhatsApp
+            </DialogTitle>
+            <DialogDescription className="text-xs leading-relaxed pt-1">
+              Nomor <span className="font-mono font-semibold text-foreground">+{sanitizeNumber(addForm.phone)}</span> terdeteksi belum terdaftar di WhatsApp. Apakah Anda yakin tetap ingin menyimpannya ke whitelist?
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2 sm:gap-0 pt-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setConfirmUnverifiedOpen(false)}
+              disabled={isSavingAdd}
+            >
+              Batal
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              onClick={performSaveWhitelist}
+              disabled={isSavingAdd}
+            >
+              {isSavingAdd ? "Menyimpan..." : "Tetap Simpan"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Modal Edit Note */}
+      <Dialog
+        open={Boolean(editingNoteItem)}
+        onOpenChange={(open) => {
+          if (!open) setEditingNoteItem(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-[400px]">
+          <form onSubmit={handleSaveNote}>
+            <DialogHeader>
+              <DialogTitle>Note Whitelist</DialogTitle>
+              <DialogDescription className="text-xs">
+                Catatan opsional untuk {editingNoteItem?.employeeName} (+{editingNoteItem?.phone})
+              </DialogDescription>
+            </DialogHeader>
+            <div className="py-3">
+              <Textarea
+                placeholder="Tambahkan catatan (kosongkan untuk menghapus note)..."
+                value={noteDraft}
+                onChange={(e) => setNoteDraft(e.target.value)}
+                className="text-xs min-h-[90px]"
+              />
+            </div>
+            <DialogFooter className="gap-2 sm:gap-0">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setEditingNoteItem(null)}
+              >
+                Batal
+              </Button>
+              <Button type="submit" size="sm" disabled={savingNote}>
+                {savingNote ? "Menyimpan..." : "Simpan Note"}
               </Button>
             </DialogFooter>
           </form>
