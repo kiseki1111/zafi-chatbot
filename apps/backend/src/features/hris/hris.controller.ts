@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Optional, Param, Patch, Post, Query, Req, Sse, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Header, Optional, Param, Patch, Post, Query, Req, Sse, UseGuards } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { EMPTY, Observable } from 'rxjs';
 import { PrismaService } from '../../core/prisma/prisma.service';
@@ -112,6 +112,8 @@ export class HrisController {
   }
 
   @Sse('assistant/stream')
+  @Header('X-Accel-Buffering', 'no')
+  @Header('Cache-Control', 'no-cache, no-transform')
   assistantStream(@Req() req: any, @Query('phone') phone?: string): Observable<MessageEvent> {
     const tenantId = this.requireStaff(req);
     if (!this.hrisAssistant) {

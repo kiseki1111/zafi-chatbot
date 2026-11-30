@@ -122,9 +122,12 @@ export function AssistantChatPage() {
   const [isTyping, setIsTyping] = useState(false);
   const [inspectorData, setInspectorData] = useState<ToolCallTrace | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const activePhoneRef = useRef<string>("");
+  activePhoneRef.current = activePhone;
+  const newMessageIdsRef = useRef<Set<string>>(new Set());
 
-  const loadWhitelist = async () => {
-    setIsLoadingWhitelist(true);
+  const loadWhitelist = async (silent = false) => {
+    if (!silent) setIsLoadingWhitelist(true);
     try {
       const res = await fetch("/api/v1/hris/whitelist");
       if (!res.ok) throw new Error("Gagal memuat whitelist");
@@ -155,16 +158,80 @@ export function AssistantChatPage() {
         lastMessageAt: item.lastMessageAt ?? null,
       }));
 
-      setWhitelist(items);
+      setWhitelist((prev) => {
+        if (
+          prev.length === items.length &&
+          prev.every(
+            (p, idx) =>
+              p.id === items[idx].id &&
+              p.enabled === items[idx].enabled &&
+              p.lastMessage === items[idx].lastMessage &&
+              p.lastMessageAt === items[idx].lastMessageAt
+          )
+        ) {
+          return prev;
+        }
+        return items;
+      });
       setActivePhone((prev) => {
         if (prev && items.some((i) => i.phone === prev)) return prev;
         const firstActive = items.find((i) => i.enabled) || items[0];
         return firstActive?.phone || "";
       });
     } catch {
-      // ignore initial load error
+      // ignore initial/background load error
     } finally {
-      setIsLoadingWhitelist(false);
+      if (!silent) setIsLoadingWhitelist(false);
+    }
+  };
+
+  const fetchMessages = async (phone: string) => {
+    if (!phone) return;
+    try {
+      const res = await fetch(
+        `/api/v1/hris/assistant/messages?phone=${encodeURIComponent(phone)}&take=50`
+      );
+      if (!res.ok) return;
+      const json = await res.json();
+      const rows: any[] = Array.isArray(json?.data)
+        ? json.data
+        : Array.isArray(json)
+          ? json
+          : [];
+      if (rows.length === 0) return;
+
+      const mapped: ChatMessage[] = rows.map((r) => {
+        const tcs: ToolCallTrace[] = Array.isArray(r.toolCalls) ? r.toolCalls : [];
+        return {
+          id: r.id,
+          sender: r.sender || "bot",
+          text: r.content || "",
+          messageType: r.messageType || "text",
+          mediaUrl: r.mediaUrl ?? null,
+          timestamp: nowWib(r.createdAt),
+          toolCall: tcs[0],
+          toolCalls: tcs,
+        };
+      });
+
+      setMessagesByPhone((prev) => {
+        const current = prev[phone] || [];
+        if (
+          current.length === mapped.length &&
+          current[current.length - 1]?.id === mapped[mapped.length - 1]?.id
+        ) {
+          return prev;
+        }
+        if (current.length > 0) {
+          const seen = new Set(current.map((m) => m.id));
+          for (const m of mapped) {
+            if (!seen.has(m.id)) newMessageIdsRef.current.add(m.id);
+          }
+        }
+        return { ...prev, [phone]: mapped };
+      });
+    } catch {
+      // ignore background fetch error
     }
   };
 
@@ -198,53 +265,35 @@ export function AssistantChatPage() {
 
   // 1. Muat riwayat percakapan nyata dari database saat berpindah kontak whitelist
   useEffect(() => {
-    if (!activePhone) return;
-    let cancelled = false;
-    fetch(`/api/v1/hris/assistant/messages?phone=${encodeURIComponent(activePhone)}&take=50`)
-      .then((res) => (res.ok ? res.json() : null))
-      .then((json) => {
-        if (cancelled || !json) return;
-        const rows: any[] = Array.isArray(json?.data)
-          ? json.data
-          : Array.isArray(json)
-            ? json
-            : [];
-        if (rows.length === 0) return;
-
-        const mapped: ChatMessage[] = rows.map((r) => {
-          const tcs: ToolCallTrace[] = Array.isArray(r.toolCalls) ? r.toolCalls : [];
-          return {
-            id: r.id,
-            sender: r.sender || "bot",
-            text: r.content || "",
-            messageType: r.messageType || "text",
-            mediaUrl: r.mediaUrl ?? null,
-            timestamp: nowWib(r.createdAt),
-            toolCall: tcs[0],
-            toolCalls: tcs,
-          };
-        });
-
-        setMessagesByPhone((prev) => ({
-          ...prev,
-          [activePhone]: mapped,
-        }));
-      })
-      .catch(() => null);
-
-    return () => {
-      cancelled = true;
-    };
+    if (activePhone) {
+      fetchMessages(activePhone);
+    }
   }, [activePhone]);
 
-  // 2. SSE Live Stream (Realtime seperti Bot WhatsApp / Chatbot CS)
+  // 2. SSE Live Stream murni (push instan seperti webhook, tanpa polling interval) + catch-up saat reconnect/focus
   useEffect(() => {
     let eventSource: EventSource | null = null;
+    let hasConnectedOnce = false;
+
+    const syncLatest = () => {
+      loadWhitelist(true);
+      if (activePhoneRef.current) {
+        fetchMessages(activePhoneRef.current);
+      }
+    };
+
     try {
       eventSource = new EventSource("/api/v1/hris/assistant/stream");
+      eventSource.onopen = () => {
+        if (hasConnectedOnce) {
+          syncLatest();
+        }
+        hasConnectedOnce = true;
+      };
       eventSource.onmessage = (event) => {
         try {
           const payload = JSON.parse(event.data);
+          if (payload?.type === "ping") return;
           const targetPhone = payload?.data?.phone;
           if (!targetPhone) return;
 
@@ -258,7 +307,7 @@ export function AssistantChatPage() {
           }
 
           if (payload?.type === "typing") {
-            if (targetPhone === activePhone) {
+            if (targetPhone === activePhoneRef.current) {
               setIsTyping(Boolean(payload?.data?.isTyping));
             }
             return;
@@ -278,6 +327,7 @@ export function AssistantChatPage() {
               toolCalls: tcs,
             };
 
+            newMessageIdsRef.current.add(liveMsg.id);
             setMessagesByPhone((prev) => {
               const existing = prev[targetPhone] || [];
               if (existing.some((m) => m.id === liveMsg.id)) return prev;
@@ -315,10 +365,13 @@ export function AssistantChatPage() {
       // ignore EventSource init error
     }
 
+    window.addEventListener("focus", syncLatest);
+
     return () => {
+      window.removeEventListener("focus", syncLatest);
       if (eventSource) eventSource.close();
     };
-  }, [activePhone]);
+  }, [user?.tenantId]);
 
   const activeContact = useMemo(
     () => whitelist.find((w) => w.phone === activePhone) || null,
@@ -437,6 +490,7 @@ export function AssistantChatPage() {
         timestamp: nowWib(),
       };
 
+      newMessageIdsRef.current.add(sentMsg.id);
       setMessagesByPhone((prev) => {
         const list = prev[targetPhone] || baseMessages;
         if (list.some((m) => m.id === sentMsg.id)) return prev;
@@ -773,16 +827,18 @@ export function AssistantChatPage() {
               <div className="flex-1 overflow-y-auto p-4 space-y-3.5">
                 {activeMessages.map((m) => {
                   const isOutgoing = m.sender === "bot" || m.sender === "admin";
+                  const shouldAnimate = newMessageIdsRef.current.has(m.id);
                   return (
                     <div
                       key={m.id}
                       className={cn(
                         "flex gap-2.5 max-w-[85%]",
                         isOutgoing
-                          ? "ml-auto flex-row-reverse"
+                          ? "ml-auto flex-row-reverse origin-bottom-right"
                           : m.sender === "system"
-                            ? "mx-auto max-w-[95%]"
-                            : "mr-auto"
+                            ? "mx-auto max-w-[95%] origin-center"
+                            : "mr-auto origin-bottom-left",
+                        shouldAnimate && "animate-chat-msg-in"
                       )}
                     >
                       {m.sender !== "system" && (
@@ -884,7 +940,7 @@ export function AssistantChatPage() {
                 })}
 
                 {isTyping && (
-                  <div className="flex gap-2.5 max-w-[80%] ml-auto flex-row-reverse">
+                  <div className="flex gap-2.5 max-w-[80%] ml-auto flex-row-reverse origin-bottom-right animate-chat-msg-in">
                     <Avatar className="h-7 w-7 shrink-0 text-[10px]">
                       <AvatarFallback className="bg-emerald-600 text-white">
                         <Bot className="h-3.5 w-3.5 animate-pulse" />

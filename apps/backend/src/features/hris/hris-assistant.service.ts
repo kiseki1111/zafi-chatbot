@@ -1,6 +1,6 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import type OpenAI from 'openai';
-import { Observable, Subject } from 'rxjs';
+import { Observable, Subject, interval, merge } from 'rxjs';
 import { filter, map } from 'rxjs/operators';
 import { OPENAI_CLIENT, OPENAI_MODEL } from '../../core/openai/openai.module';
 import { PrismaService } from '../../core/prisma/prisma.service';
@@ -89,10 +89,10 @@ export class HrisAssistantService {
     @Optional() private readonly prisma?: PrismaService,
   ) {}
 
-  /** Subscribe ke SSE stream pesan Chat Asisten, terisolasi per tenantId. */
+  /** Subscribe ke SSE stream pesan Chat Asisten, terisolasi per tenantId (+ keepalive ping 25s). */
   subscribeStream(tenantId: string | null, phone?: string): Observable<MessageEvent> {
     const canonicalFilter = phone ? this.canonicalPhone(phone) : '';
-    return this.events$.asObservable().pipe(
+    const stream$ = this.events$.asObservable().pipe(
       filter((e) => {
         if (!tenantId || e.data.tenantId !== tenantId) return false;
         if (canonicalFilter && e.data.phone !== canonicalFilter) return false;
@@ -100,6 +100,11 @@ export class HrisAssistantService {
       }),
       map((e) => ({ data: e }) as MessageEvent),
     );
+    // ponytail: keepalive tiap 25 detik agar Cloudflare/Traefik tidak memutus koneksi SSE yang idle
+    const heartbeat$ = interval(25_000).pipe(
+      map(() => ({ data: { type: 'ping' } }) as MessageEvent),
+    );
+    return merge(stream$, heartbeat$);
   }
 
   async getMessages(tenantId: string | null, phone: string, take = 50) {
