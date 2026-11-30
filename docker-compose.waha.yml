@@ -1,12 +1,12 @@
 services:
   waha:
-    image: devlikeapro/waha:chrome
+    image: devlikeapro/waha:latest
     container_name: waha-core
     restart: unless-stopped
-    # ponytail: engine WEBJS pakai Chrome asli; default Docker shm 64MB kehabisan kuota
-    # dan Chrome crash diam-diam (FAILED tanpa reason), bukan dibunuh OOM-killer kernel.
-    shm_size: "2gb"
+    # ponytail: engine NOWEB tidak memakai Chrome/Puppeteer; hemat RAM & tidak butuh shm_size besar
     environment:
+      WHATSAPP_DEFAULT_ENGINE: NOWEB
+      WAHA_NOWEB_WA_VERSION: auto-web
       PORT: 3000
       WAHA_PORT: 3000
       WAHA_PRINT_QR: "false"
@@ -20,7 +20,7 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
     volumes:
-      - waha_sessions:/.waha/sessions
+      - waha_sessions:/app/.sessions
     networks:
       - app-network
 
