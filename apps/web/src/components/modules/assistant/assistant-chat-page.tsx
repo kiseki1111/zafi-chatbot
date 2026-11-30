@@ -54,6 +54,8 @@ interface WhitelistContact {
   enabled: boolean;
   isHrOrManager: boolean;
   lastActive: string;
+  lastMessage?: string | null;
+  lastMessageAt?: string | null;
 }
 
 type FilterKey = "all" | "active" | "blocked" | "hr";
@@ -68,9 +70,10 @@ function getInitials(name: string): string {
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 }
 
-function nowWib(): string {
+function nowWib(isoOrDate?: string | number | Date): string {
+  const d = isoOrDate ? new Date(isoOrDate) : new Date();
   return (
-    new Date().toLocaleTimeString("id-ID", {
+    d.toLocaleTimeString("id-ID", {
       hour: "2-digit",
       minute: "2-digit",
     }) + " WIB"
@@ -139,6 +142,8 @@ export function AssistantChatPage() {
             : HR_MANAGER_PATTERN.test(item.position || "") ||
               HR_MANAGER_PATTERN.test(item.department || ""),
         lastActive: item.lastActive || "Terverifikasi Sistem",
+        lastMessage: item.lastMessage ?? null,
+        lastMessageAt: item.lastMessageAt ?? null,
       }));
 
       setWhitelist(items);
@@ -185,6 +190,128 @@ export function AssistantChatPage() {
     loadWhitelist(false);
     loadAssistantSession();
   }, [user?.tenantId]);
+
+  // 1. Muat riwayat percakapan nyata dari database saat berpindah kontak whitelist
+  useEffect(() => {
+    if (!activePhone) return;
+    let cancelled = false;
+    fetch(`/api/v1/hris/assistant/messages?phone=${encodeURIComponent(activePhone)}&take=50`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (cancelled || !json) return;
+        const rows: any[] = Array.isArray(json?.data)
+          ? json.data
+          : Array.isArray(json)
+            ? json
+            : [];
+        if (rows.length === 0) return;
+
+        const mapped: ChatMessage[] = rows.map((r) => {
+          const tcs: ToolCallTrace[] = Array.isArray(r.toolCalls) ? r.toolCalls : [];
+          return {
+            id: r.id,
+            sender: r.sender || "bot",
+            text: r.content || "",
+            timestamp: nowWib(r.createdAt),
+            toolCall: tcs[0],
+            toolCalls: tcs,
+          };
+        });
+
+        setMessagesByPhone((prev) => ({
+          ...prev,
+          [activePhone]: mapped,
+        }));
+
+        const lastWithTool = [...mapped].reverse().find((m) => m.toolCall);
+        if (lastWithTool?.toolCall) {
+          setInspectorData(lastWithTool.toolCall);
+        }
+      })
+      .catch(() => null);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activePhone]);
+
+  // 2. SSE Live Stream (Realtime seperti Bot WhatsApp / Chatbot CS)
+  useEffect(() => {
+    let eventSource: EventSource | null = null;
+    try {
+      eventSource = new EventSource("/api/v1/hris/assistant/stream");
+      eventSource.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(event.data);
+          const targetPhone = payload?.data?.phone;
+          if (!targetPhone) return;
+
+          if (payload?.type === "reset") {
+            setMessagesByPhone((prev) => {
+              const next = { ...prev };
+              delete next[targetPhone];
+              return next;
+            });
+            return;
+          }
+
+          if (payload?.type === "message" && payload?.data?.message) {
+            const raw = payload.data.message;
+            const tcs: ToolCallTrace[] = Array.isArray(raw.toolCalls) ? raw.toolCalls : [];
+            const liveMsg: ChatMessage = {
+              id: raw.id,
+              sender: raw.sender || "bot",
+              text: raw.content || "",
+              timestamp: nowWib(raw.createdAt),
+              toolCall: tcs[0],
+              toolCalls: tcs,
+            };
+
+            setMessagesByPhone((prev) => {
+              const existing = prev[targetPhone] || [];
+              if (existing.some((m) => m.id === liveMsg.id)) return prev;
+              // Replace optimistic user message if same text & recent
+              const filtered =
+                liveMsg.sender === "user"
+                  ? existing.filter(
+                      (m) => !(m.id.startsWith("u-temp-") && m.text === liveMsg.text)
+                    )
+                  : existing;
+              return {
+                ...prev,
+                [targetPhone]: [...filtered, liveMsg],
+              };
+            });
+
+            setWhitelist((prev) =>
+              prev.map((w) =>
+                w.phone === targetPhone
+                  ? {
+                      ...w,
+                      lastMessage: liveMsg.text,
+                      lastMessageAt: raw.createdAt || new Date().toISOString(),
+                      lastActive: nowWib(raw.createdAt),
+                    }
+                  : w
+              )
+            );
+
+            if (targetPhone === activePhone && tcs[0]) {
+              setInspectorData(tcs[0]);
+            }
+          }
+        } catch {
+          // ignore malformed SSE event
+        }
+      };
+    } catch {
+      // ignore EventSource init error
+    }
+
+    return () => {
+      if (eventSource) eventSource.close();
+    };
+  }, [activePhone]);
 
   const activeContact = useMemo(
     () => whitelist.find((w) => w.phone === activePhone) || null,
@@ -279,7 +406,7 @@ export function AssistantChatPage() {
       : [welcomeMessageFor(activeContact)];
 
     const userMsg: ChatMessage = {
-      id: "u-" + Date.now(),
+      id: "u-temp-" + Date.now(),
       sender: "user",
       text: q,
       timestamp: nowWib(),
@@ -334,8 +461,9 @@ export function AssistantChatPage() {
           : [];
 
       const primaryTool = toolCalls[0];
+      const botMsgId = data?.botMessageId || "b-" + Date.now();
       const botMsg: ChatMessage = {
-        id: "b-" + Date.now(),
+        id: botMsgId,
         sender: "bot",
         text:
           data?.reply ||
@@ -347,10 +475,16 @@ export function AssistantChatPage() {
         toolCalls,
       };
 
-      setMessagesByPhone((prev) => ({
-        ...prev,
-        [targetPhone]: [...(prev[targetPhone] || baseMessages), botMsg],
-      }));
+      setMessagesByPhone((prev) => {
+        const list = prev[targetPhone] || baseMessages;
+        const reconciled = data?.userMessageId
+          ? list.map((m) => (m.id === userMsg.id ? { ...m, id: data.userMessageId } : m))
+          : list;
+        if (reconciled.some((m) => m.id === botMsg.id)) {
+          return { ...prev, [targetPhone]: reconciled };
+        }
+        return { ...prev, [targetPhone]: [...reconciled, botMsg] };
+      });
       if (primaryTool) {
         setInspectorData(primaryTool);
       }
@@ -569,7 +703,7 @@ export function AssistantChatPage() {
                           +{c.phone}
                         </p>
                         <p className="text-[10px] text-muted-foreground truncate">
-                          {c.position} • {c.department}
+                          {c.lastMessage ? c.lastMessage : `${c.position} • ${c.department}`}
                         </p>
                       </div>
                     </button>

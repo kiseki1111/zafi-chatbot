@@ -530,3 +530,18 @@ model HrisAssistantContact {
   @@unique([tenantId, phone])
   @@map("hris_assistant_contacts")
 }
+
+// --- RIWAYAT CHAT REALTIME ASISTEN HR & FINANCE (per-tenant & phone) ---
+model HrisAssistantMessage {
+  id        String   @id @default(uuid())
+  tenantId  String   @map("tenant_id")
+  phone     String   @db.VarChar(20)
+  sender    String   @db.VarChar(20) // 'user' | 'bot' | 'system'
+  content   String   @db.Text
+  toolCalls Json?    @map("tool_calls")
+  source    String   @default("whatsapp") @db.VarChar(20) // 'whatsapp' | 'dashboard'
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([tenantId, phone, createdAt])
+  @@map("hris_assistant_messages")
+}

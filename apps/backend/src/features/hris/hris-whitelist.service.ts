@@ -18,6 +18,8 @@ export interface WhitelistItemDto {
   isHrOrManager: boolean;
   lastActive: string;
   lastActiveAt: string | null;
+  lastMessage?: string | null;
+  lastMessageAt?: string | null;
   createdAt: string;
 }
 
@@ -91,7 +93,34 @@ export class HrisWhitelistService {
       orderBy: { createdAt: 'desc' },
     });
 
-    const items = rows.map((r) => this.toDto(r));
+    const lastMsgMap = new Map<string, { content: string; createdAt: string }>();
+    if ((this.prisma as any).hrisAssistantMessage && rows.length > 0) {
+      const recentMsgs = await (this.prisma as any).hrisAssistantMessage
+        .findMany({
+          where: { tenantId, phone: { in: rows.map((r) => r.phone) } },
+          orderBy: { createdAt: 'desc' },
+          take: rows.length * 5,
+        })
+        .catch(() => []);
+      for (const m of recentMsgs) {
+        if (!lastMsgMap.has(m.phone)) {
+          lastMsgMap.set(m.phone, {
+            content: m.content,
+            createdAt: m.createdAt ? new Date(m.createdAt).toISOString() : new Date().toISOString(),
+          });
+        }
+      }
+    }
+
+    const items = rows.map((r) => {
+      const dto = this.toDto(r);
+      const last = lastMsgMap.get(r.phone);
+      return {
+        ...dto,
+        lastMessage: last?.content ?? null,
+        lastMessageAt: last?.createdAt ?? null,
+      };
+    });
     const departments = new Set(items.map((i) => i.department).filter(Boolean));
 
     return {

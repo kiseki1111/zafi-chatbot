@@ -1,5 +1,7 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import type OpenAI from 'openai';
+import { Observable, Subject } from 'rxjs';
+import { filter, map } from 'rxjs/operators';
 import { OPENAI_CLIENT, OPENAI_MODEL } from '../../core/openai/openai.module';
 import { PrismaService } from '../../core/prisma/prisma.service';
 import { HrisService } from './hris.service';
@@ -18,12 +20,31 @@ export interface HrisAssistantReply {
   toolCalls?: HrisAssistantToolCall[];
   blockedByWhitelist?: boolean;
   reason?: string;
+  userMessageId?: string;
+  botMessageId?: string;
   employee?: {
     nik: string;
     name: string;
     department: string;
     position: string;
     isHrOrManager: boolean;
+  };
+}
+
+export interface AssistantStreamEvent {
+  type: 'message' | 'reset';
+  data: {
+    tenantId: string;
+    phone: string;
+    message?: {
+      id: string;
+      phone: string;
+      sender: 'user' | 'bot' | 'system';
+      content: string;
+      toolCalls?: HrisAssistantToolCall[] | null;
+      source: string;
+      createdAt: string;
+    };
   };
 }
 
@@ -56,6 +77,7 @@ const HR_MANAGER_PATTERN = /\b(hr|hrd|human\s*resource|manager|manajer|direktur|
 export class HrisAssistantService {
   private readonly logger = new Logger(HrisAssistantService.name);
   private readonly memory = new Map<string, MemoryEntry>();
+  private readonly events$ = new Subject<AssistantStreamEvent>();
 
   constructor(
     private readonly hrisService: HrisService,
@@ -63,6 +85,94 @@ export class HrisAssistantService {
     @Optional() @Inject(OPENAI_MODEL) private readonly model: string = 'gpt-4o-mini',
     @Optional() private readonly prisma?: PrismaService,
   ) {}
+
+  /** Subscribe ke SSE stream pesan Chat Asisten, terisolasi per tenantId. */
+  subscribeStream(tenantId: string | null, phone?: string): Observable<MessageEvent> {
+    const canonicalFilter = phone ? this.canonicalPhone(phone) : '';
+    return this.events$.asObservable().pipe(
+      filter((e) => {
+        if (!tenantId || e.data.tenantId !== tenantId) return false;
+        if (canonicalFilter && e.data.phone !== canonicalFilter) return false;
+        return true;
+      }),
+      map((e) => ({ data: e }) as MessageEvent),
+    );
+  }
+
+  async getMessages(tenantId: string | null, phone: string, take = 50) {
+    if (!tenantId || !phone || !this.prisma?.hrisAssistantMessage) {
+      return [];
+    }
+    const canonical = this.canonicalPhone(phone);
+    if (!canonical) return [];
+
+    const rows = await this.prisma.hrisAssistantMessage.findMany({
+      where: { tenantId, phone: canonical },
+      orderBy: { createdAt: 'desc' },
+      take: Math.min(Math.max(Number(take) || 50, 1), 200),
+    });
+
+    return rows.reverse().map((r) => ({
+      id: r.id,
+      phone: r.phone,
+      sender: r.sender as 'user' | 'bot' | 'system',
+      content: r.content,
+      toolCalls: Array.isArray(r.toolCalls) ? (r.toolCalls as unknown as HrisAssistantToolCall[]) : null,
+      source: r.source,
+      createdAt: r.createdAt.toISOString(),
+    }));
+  }
+
+  private async persistAndEmit(
+    tenantId: string,
+    phone: string,
+    sender: 'user' | 'bot' | 'system',
+    content: string,
+    source: string,
+    toolCalls?: HrisAssistantToolCall[],
+  ): Promise<string> {
+    const canonical = this.canonicalPhone(phone) || phone;
+    let id = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    let createdAt = new Date().toISOString();
+
+    if (this.prisma?.hrisAssistantMessage) {
+      try {
+        const saved = await this.prisma.hrisAssistantMessage.create({
+          data: {
+            tenantId,
+            phone: canonical,
+            sender,
+            content,
+            source,
+            ...(toolCalls && toolCalls.length > 0 ? { toolCalls: toolCalls as any } : {}),
+          },
+        });
+        id = saved.id;
+        createdAt = saved.createdAt.toISOString();
+      } catch (err: any) {
+        this.logger.warn(`[HrisAssistant] Gagal simpan pesan ke DB: ${err?.message || err}`);
+      }
+    }
+
+    this.events$.next({
+      type: 'message',
+      data: {
+        tenantId,
+        phone: canonical,
+        message: {
+          id,
+          phone: canonical,
+          sender,
+          content,
+          toolCalls: toolCalls && toolCalls.length > 0 ? toolCalls : null,
+          source,
+          createdAt,
+        },
+      },
+    });
+
+    return id;
+  }
 
   /** Normalisasi chatId WhatsApp menjadi nomor telepon bersih. */
   normalizePhone(chatIdOrPhone: string): string {
@@ -82,6 +192,7 @@ export class HrisAssistantService {
     tenantId: string | null,
     chatIdOrPhone: string,
     rawText: string,
+    source: 'whatsapp' | 'dashboard' = 'whatsapp',
   ): Promise<HrisAssistantReply> {
     const text = (rawText || '').trim();
     if (!tenantId || !text) {
@@ -167,6 +278,16 @@ export class HrisAssistantService {
     const memKey = `${tenantId}:${phone}`;
     if (/^\/?(reset|mulai ulang)$/i.test(text)) {
       this.memory.delete(memKey);
+      const canonical = this.canonicalPhone(phone) || phone;
+      if (this.prisma?.hrisAssistantMessage) {
+        await this.prisma.hrisAssistantMessage
+          .deleteMany({ where: { tenantId, phone: canonical } })
+          .catch(() => {});
+      }
+      this.events$.next({
+        type: 'reset',
+        data: { tenantId, phone: canonical },
+      });
       return {
         handled: true,
         reply: `Percakapan direset. Ada yang bisa saya bantu, ${employee.name}?`,
@@ -174,11 +295,17 @@ export class HrisAssistantService {
       };
     }
 
+    const userMessageId = await this.persistAndEmit(tenantId, phone, 'user', text, source);
+
     if (!this.openai) {
+      const reply = 'Maaf, layanan AI Asisten HRD sedang belum dikonfigurasi.';
+      const botMessageId = await this.persistAndEmit(tenantId, phone, 'bot', reply, source);
       return {
         handled: true,
-        reply: 'Maaf, layanan AI Asisten HRD sedang belum dikonfigurasi.',
+        reply,
         employee,
+        userMessageId,
+        botMessageId,
       };
     }
 
@@ -240,12 +367,23 @@ export class HrisAssistantService {
       }
     } catch (err: any) {
       this.logger.error(`[HrisAssistant] Error AI/tool loop tenant=${tenantId}: ${err?.message || err}`);
+      const errReply = 'Maaf, terjadi gangguan saat memproses permintaan Anda. Silakan coba lagi sebentar.';
+      const botMessageId = await this.persistAndEmit(
+        tenantId,
+        phone,
+        'bot',
+        errReply,
+        source,
+        toolCalls,
+      );
       return {
         handled: true,
-        reply: 'Maaf, terjadi gangguan saat memproses permintaan Anda. Silakan coba lagi sebentar.',
+        reply: errReply,
         toolsUsed,
         toolCalls,
         employee,
+        userMessageId,
+        botMessageId,
       };
     }
 
@@ -259,7 +397,24 @@ export class HrisAssistantService {
       { role: 'assistant', content: finalReply },
     ]);
 
-    return { handled: true, reply: finalReply, toolsUsed, toolCalls, employee };
+    const botMessageId = await this.persistAndEmit(
+      tenantId,
+      phone,
+      'bot',
+      finalReply,
+      source,
+      toolCalls,
+    );
+
+    return {
+      handled: true,
+      reply: finalReply,
+      toolsUsed,
+      toolCalls,
+      employee,
+      userMessageId,
+      botMessageId,
+    };
   }
 
   private extractIdentity(data: any): EmployeeIdentity {

@@ -1,4 +1,5 @@
-import { Body, Controller, Delete, ForbiddenException, Get, Optional, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, ForbiddenException, Get, Optional, Param, Patch, Post, Query, Req, Sse, UseGuards } from '@nestjs/common';
+import { EMPTY, Observable } from 'rxjs';
 import { HrisService } from './hris.service';
 import { HrisAssistantService } from './hris-assistant.service';
 import { HrisWhitelistService } from './hris-whitelist.service';
@@ -105,6 +106,28 @@ export class HrisController {
     return this.hrisService.getEmployeesSummary(tenantId);
   }
 
+  @Sse('assistant/stream')
+  assistantStream(@Req() req: any, @Query('phone') phone?: string): Observable<MessageEvent> {
+    const tenantId = this.requireStaff(req);
+    if (!this.hrisAssistant) {
+      return EMPTY;
+    }
+    return this.hrisAssistant.subscribeStream(tenantId, phone);
+  }
+
+  @Get('assistant/messages')
+  async assistantMessages(
+    @Req() req: any,
+    @Query('phone') phone: string,
+    @Query('take') take?: string,
+  ) {
+    const tenantId = this.requireStaff(req);
+    if (!this.hrisAssistant || !phone) {
+      return [];
+    }
+    return this.hrisAssistant.getMessages(tenantId, phone, Number(take) || 50);
+  }
+
   @Post('assistant/chat')
   async assistantChat(
     @Req() req: any,
@@ -114,7 +137,12 @@ export class HrisController {
     if (!this.hrisAssistant) {
       return { handled: false, reply: 'Layanan Asisten HRD tidak tersedia.' };
     }
-    return this.hrisAssistant.handleMessage(tenantId, body?.phone || '', body?.text || '');
+    return this.hrisAssistant.handleMessage(
+      tenantId,
+      body?.phone || '',
+      body?.text || '',
+      'dashboard',
+    );
   }
 
   // --- Whitelist Nomor WA Asisten HR & Finance (per-tenant) ---

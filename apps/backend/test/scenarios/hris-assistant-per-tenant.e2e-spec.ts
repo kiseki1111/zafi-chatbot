@@ -181,6 +181,6 @@ describe('E2E: Per-Tenant WAHA Personal Assistant (asisten-*) & HRIS Chat', () =
       .set('Authorization', `Bearer ${managerToken}`)
       .send({ phone: '628123', text: 'cek cuti' });
     expect(ok.status).toBe(201);
-    expect(mockHrisAssistant.handleMessage).toHaveBeenCalledWith('tenant-A', '628123', 'cek cuti');
+    expect(mockHrisAssistant.handleMessage).toHaveBeenCalledWith('tenant-A', '628123', 'cek cuti', 'dashboard');
   });
 });
