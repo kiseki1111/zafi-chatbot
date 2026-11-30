@@ -38,8 +38,6 @@ export const VIEW_TITLES: Record<ViewKey, { title: string; desc: string }> = {
   assistant_chat: { title: "Chat Asisten (Internal)", desc: "Simulasi & uji coba interaksi asisten internal untuk query HRIS dan Akuntansi" },
   wa_whitelist: { title: "Whitelist Nomor WhatsApp", desc: "Kelola daftar nomor staf yang berhak mengakses asisten & tool cek status WA aktif" },
   integrations: { title: "Integrasi Sistem (HRIS & Accounting)", desc: "Pintu koneksi API dan katalog tool calling data HR & Finansial" },
-  employees: { title: "Karyawan & Hak Akses", desc: "Kelola direktori staf terdaftar, nomor WhatsApp, dan batasan akses data" },
-  audit_logs: { title: "Riwayat & Audit Log", desc: "Audit trail interaksi query staf, pelacakan pemanggilan tool, dan kepatuhan privasi" },
 
   // 4. Konfigurasi Bersama
   knowledge: { title: "Knowledge Base", desc: "Kelola dokumen pengetahuan bot (SOP, regulasi perusahaan, brosur & katalog)" },

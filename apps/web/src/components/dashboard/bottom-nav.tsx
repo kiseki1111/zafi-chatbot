@@ -105,8 +105,6 @@ export function BottomNav() {
     assistant_chat: MessageSquareText,
     wa_whitelist: ShieldCheck,
     integrations: Blocks,
-    employees: Users,
-    audit_logs: FileText,
     chatbot: MessageCircle,
     crm: Users,
     products: Package,

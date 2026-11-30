@@ -45,8 +45,6 @@ export const MENU_ITEMS: MenuItem[] = [
   { key: "assistant_chat",label: "Chat Asisten",           icon: "Bot", section: "assistant" },
   { key: "wa_whitelist",  label: "Whitelist Nomor WA",     icon: "ShieldCheck", section: "assistant" },
   { key: "integrations",  label: "Integrasi Sistem",       icon: "Blocks", section: "assistant" },
-  { key: "employees",     label: "Karyawan & Akses",       icon: "UserCheck", section: "assistant" },
-  { key: "audit_logs",    label: "Riwayat & Audit",        icon: "FileText", section: "assistant" },
 
   // 3. Modul Konfigurasi Bersama
   { key: "knowledge",     label: "Knowledge Base",         icon: "Book", section: "config" },
@@ -95,8 +93,6 @@ export function menuForRole(
       "assistant_chat",
       "wa_whitelist",
       "integrations",
-      "employees",
-      "audit_logs",
       "knowledge",
       "settings",
     ];

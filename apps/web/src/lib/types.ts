@@ -29,8 +29,6 @@ export type ViewKey =
   | "assistant_chat"
   | "wa_whitelist"
   | "integrations"
-  | "employees"
-  | "audit_logs"
   // Konfigurasi Bersama
   | "knowledge"
   | "settings"

@@ -14,8 +14,6 @@ import { OnboardingWizardDialog } from "@/components/modules/onboarding/onboardi
 import { AssistantChatPage } from "@/components/modules/assistant/assistant-chat-page";
 import { WaWhitelistPage } from "@/components/modules/whitelist/wa-whitelist-page";
 import { IntegrationsPage } from "@/components/modules/integrations/integrations-page";
-import { EmployeesPage } from "@/components/modules/employees/employees-page";
-import { AssistantAuditLogsPage } from "@/components/modules/audit/audit-logs-page";
 
 // Lazy load modul sekunder / superadmin yang jarang dibuka
 const Loading = () => <div className="p-8 space-y-4"><Skeleton className="h-8 w-64" /><Skeleton className="h-[400px] w-full" /></div>;
@@ -183,8 +181,6 @@ export function DashboardShell() {
       case "assistant_chat": return <AssistantChatPage />;
       case "wa_whitelist": return <WaWhitelistPage />;
       case "integrations": return <IntegrationsPage />;
-      case "employees": return <EmployeesPage />;
-      case "audit_logs": return <AssistantAuditLogsPage />;
       // Bersama
       case "knowledge": return <KnowledgePage />;
       case "settings": return <SettingsPage />;
