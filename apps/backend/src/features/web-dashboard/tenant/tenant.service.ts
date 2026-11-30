@@ -373,6 +373,22 @@ export const TOPUP_CATALOG: Record<
   },
 };
 
+// ponytail: paket berbayar/internal (bukan trial lite) tidak boleh dianggap trial expired walau ada sisa metadata lama
+const PAID_NON_TRIAL_PLANS = new Set([
+  'bronze',
+  'silver',
+  'gold',
+  'enterprise',
+  'developer',
+  'pro',
+  'business',
+]);
+
+export function isPaidNonTrialPlan(metadata: any): boolean {
+  const raw = metadata?.plan ? String(metadata.plan).toLowerCase() : '';
+  return PAID_NON_TRIAL_PLANS.has(raw);
+}
+
 // ponytail: helper ringkas kapasitas limit tier tenant tanpa abstraksi berlebih
 export function resolveTenantCapacity(metadata: any) {
   const raw = metadata?.plan ? String(metadata.plan).toLowerCase() : null;
@@ -401,6 +417,7 @@ export function resolveTenantCapacity(metadata: any) {
   }
   const cfg = PLAN_TIERS[raw] || PLAN_TIERS.lite;
   const isDeveloper = raw === 'developer';
+  const isPaidPlan = isPaidNonTrialPlan(metadata);
   return {
     planKey: raw,
     planName: cfg.name,
@@ -417,8 +434,8 @@ export function resolveTenantCapacity(metadata: any) {
     extraUsers: extraUsers,
     extraProjects: extraProj,
     isDeveloper,
-    isTrial: isDeveloper ? false : Boolean(metadata?.isTrial),
-    isTrialExpired: isDeveloper
+    isTrial: isPaidPlan ? false : Boolean(metadata?.isTrial),
+    isTrialExpired: isPaidPlan
       ? false
       : Boolean(
           metadata?.isTrial &&
@@ -440,11 +457,14 @@ export function isFeatureAllowed(
   const raw = metadata?.plan ? String(metadata.plan).toLowerCase() : null;
   if (raw === 'developer') return true;
 
-  const isTrialExpired = Boolean(
-    metadata?.isTrial &&
-      metadata?.trialExpiresAt &&
-      new Date(metadata.trialExpiresAt).getTime() < Date.now(),
-  );
+  const isPaidPlan = isPaidNonTrialPlan(metadata);
+  const isTrialExpired = isPaidPlan
+    ? false
+    : Boolean(
+        metadata?.isTrial &&
+          metadata?.trialExpiresAt &&
+          new Date(metadata.trialExpiresAt).getTime() < Date.now(),
+      );
   if (isTrialExpired) return false;
 
   if (!raw) return false;

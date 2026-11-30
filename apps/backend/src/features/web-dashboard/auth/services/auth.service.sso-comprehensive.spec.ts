@@ -983,30 +983,32 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
       ).rejects.toThrow(ForbiddenException);
     });
 
-    it('E-08 (REGRESSI): Tenant paket developer/unlimited dengan sisa metadata isTrial expired -> tetap 200', async () => {
-      (axios.post as jest.Mock).mockResolvedValueOnce({
-        data: { valid: true, entitled: true, customerId: 'c-dev', customerName: 'Dev', chatbotTenantId: 't-dev' },
-      });
-      mockPrisma.user.findUnique.mockResolvedValueOnce(null);
-      mockPrisma.tenant.findUnique.mockResolvedValueOnce({
-        id: 't-dev',
-        metadata: { plan: 'developer', isTrial: true, trialExpiresAt: '2020-01-01T00:00:00Z' },
-      });
-      mockPrisma.user.upsert.mockResolvedValueOnce({
-        id: 'u-dev',
-        email: 'dev@t1.com',
-        name: 'dev',
-        role: 'manager',
-        tenantId: 't-dev',
-        tenant: {
-          id: 't-dev',
-          metadata: { plan: 'developer', isTrial: true, trialExpiresAt: '2020-01-01T00:00:00Z' },
-        },
-      });
+    it('E-08 (REGRESSI): Tenant paket developer/berbayar (enterprise) dengan sisa metadata isTrial expired -> tetap 200', async () => {
+      for (const plan of ['developer', 'enterprise', 'gold', 'silver', 'bronze']) {
+        (axios.post as jest.Mock).mockResolvedValueOnce({
+          data: { valid: true, entitled: true, customerId: `c-${plan}`, customerName: plan, chatbotTenantId: `t-${plan}` },
+        });
+        mockPrisma.user.findUnique.mockResolvedValueOnce(null);
+        mockPrisma.tenant.findUnique.mockResolvedValueOnce({
+          id: `t-${plan}`,
+          metadata: { plan, isTrial: true, trialExpiresAt: '2020-01-01T00:00:00Z' },
+        });
+        mockPrisma.user.upsert.mockResolvedValueOnce({
+          id: `u-${plan}`,
+          email: `${plan}@t1.com`,
+          name: plan,
+          role: 'manager',
+          tenantId: `t-${plan}`,
+          tenant: {
+            id: `t-${plan}`,
+            metadata: { plan, isTrial: true, trialExpiresAt: '2020-01-01T00:00:00Z' },
+          },
+        });
 
-      const res = await service.login({ email: 'dev@t1.com', passwordPlain: 'pw' }, '127.0.0.1', 'ua');
-      expect(res.accessToken).toBeDefined();
-      expect(res.user.hasSubscription).toBe(true);
+        const res = await service.login({ email: `${plan}@t1.com`, passwordPlain: 'pw' }, '127.0.0.1', 'ua');
+        expect(res.accessToken).toBeDefined();
+        expect(res.user.hasSubscription).toBe(true);
+      }
     });
   });
 
