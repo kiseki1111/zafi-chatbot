@@ -56,6 +56,16 @@ export class WahaController implements OnApplicationBootstrap {
     return true;
   }
 
+  // Buffer debounce 15 detik untuk sesi Asisten HRIS (menggabungkan chat beruntun + efek mengetik seperti Chatbot CS)
+  private readonly assistantDebounceMap = new Map<
+    string,
+    {
+      texts: string[];
+      timer: NodeJS.Timeout;
+      media?: { messageType?: string; mediaUrl?: string | null };
+    }
+  >();
+
   constructor(
     private readonly wahaService: WahaService,
     private readonly prisma: PrismaService,
@@ -1916,19 +1926,123 @@ export class WahaController implements OnApplicationBootstrap {
                 `[WahaController] Session asisten "${sessionName}" tidak punya tenantId; pesan diabaikan.`,
               );
             } else {
-              const res = await this.hrisAssistant.handleMessage(
-                sessionTenantId,
-                sender,
-                text,
-              );
-              if (res.handled && res.reply) {
-                await this.wahaService
-                  .sendText(sessionName, sender, res.reply)
-                  .catch((err) =>
-                    this.logger.warn(
-                      `[WahaController] Gagal kirim balasan Asisten HRD ke WAHA: ${err?.message || err}`,
-                    ),
-                  );
+              const incomingMediaUrl =
+                storedMediaUrl ||
+                extractedMediaUrl ||
+                mediaUrls?.[0] ||
+                audioUrl ||
+                null;
+              const incomingMsgType = isImageMsg
+                ? 'image'
+                : isAudioMsg
+                  ? 'audio'
+                  : isVideoMsg
+                    ? 'video'
+                    : isMediaMsg
+                      ? 'document'
+                      : 'text';
+              const mediaPayload = incomingMediaUrl
+                ? { messageType: incomingMsgType, mediaUrl: incomingMediaUrl }
+                : undefined;
+
+              const canDebounce =
+                process.env.NODE_ENV !== 'test' &&
+                typeof (this.hrisAssistant as any).recordIncomingMessageIfWhitelisted ===
+                  'function';
+
+              if (!canDebounce) {
+                const res = mediaPayload
+                  ? await this.hrisAssistant.handleMessage(
+                      sessionTenantId,
+                      sender,
+                      text,
+                      'whatsapp',
+                      mediaPayload,
+                    )
+                  : await this.hrisAssistant.handleMessage(
+                      sessionTenantId,
+                      sender,
+                      text,
+                    );
+                if (res.handled && res.reply) {
+                  await this.wahaService
+                    .sendText(sessionName, sender, res.reply)
+                    .catch((err) =>
+                      this.logger.warn(
+                        `[WahaController] Gagal kirim balasan Asisten HRD ke WAHA: ${err?.message || err}`,
+                      ),
+                    );
+                }
+              } else {
+                // 1. Catat pesan masuk ke DB + SSE segera (tanpa sendSeen / centang biru)
+                const rec = await this.hrisAssistant.recordIncomingMessageIfWhitelisted(
+                  sessionTenantId,
+                  sender,
+                  text,
+                  mediaPayload,
+                );
+                if (rec.allowed) {
+                  const bufKey = `${sessionName}:${sender}`;
+                  const existingBuf = this.assistantDebounceMap.get(bufKey);
+                  const chunkText = (text || '').trim();
+                  if (existingBuf) {
+                    clearTimeout(existingBuf.timer);
+                    if (chunkText) existingBuf.texts.push(chunkText);
+                    if (mediaPayload) existingBuf.media = mediaPayload;
+                  }
+                  const texts = existingBuf ? existingBuf.texts : chunkText ? [chunkText] : [];
+                  const latestMedia = existingBuf?.media || mediaPayload;
+
+                  const timer = setTimeout(async () => {
+                    const entry = this.assistantDebounceMap.get(bufKey);
+                    this.assistantDebounceMap.delete(bufKey);
+                    const combinedText = (entry?.texts || texts).join('\n').trim();
+                    const finalMedia = entry?.media || latestMedia;
+
+                    try {
+                      this.hrisAssistant?.emitTyping?.(sessionTenantId, sender, true);
+                      await this.wahaService
+                        .sendTypingPresence?.(sessionName, sender)
+                        .catch(() => {});
+
+                      const res = await this.hrisAssistant!.handleMessage(
+                        sessionTenantId,
+                        sender,
+                        combinedText,
+                        'whatsapp',
+                        finalMedia,
+                        { skipUserPersist: true },
+                      );
+
+                      if (res.handled && res.reply) {
+                        const typingDelayMs = 3000 + Math.floor(Math.random() * 1000);
+                        await new Promise((resolve) => setTimeout(resolve, typingDelayMs));
+                        await this.wahaService
+                          .stopTypingPresence?.(sessionName, sender)
+                          .catch(() => {});
+                        await this.wahaService
+                          .sendText(sessionName, sender, res.reply)
+                          .catch((err) =>
+                            this.logger.warn(
+                              `[WahaController] Gagal kirim balasan Asisten HRD ke WAHA: ${err?.message || err}`,
+                            ),
+                          );
+                      } else {
+                        await this.wahaService
+                          .stopTypingPresence?.(sessionName, sender)
+                          .catch(() => {});
+                      }
+                    } finally {
+                      this.hrisAssistant?.emitTyping?.(sessionTenantId, sender, false);
+                    }
+                  }, 15000);
+
+                  this.assistantDebounceMap.set(bufKey, {
+                    texts,
+                    media: latestMedia,
+                    timer,
+                  });
+                }
               }
             }
           } else {

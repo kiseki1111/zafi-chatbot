@@ -6,6 +6,7 @@ import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
@@ -13,7 +14,6 @@ import {
   Send,
   User,
   Terminal,
-  Sparkles,
   Zap,
   RotateCcw,
   Search,
@@ -22,6 +22,7 @@ import {
   RefreshCw,
   ChevronLeft,
   ArrowUpRight,
+  FileText,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useAppStore } from "@/lib/app-store";
@@ -36,8 +37,10 @@ interface ToolCallTrace {
 
 interface ChatMessage {
   id: string;
-  sender: "user" | "bot" | "system";
+  sender: "user" | "bot" | "admin" | "system";
   text: string;
+  messageType?: string;
+  mediaUrl?: string | null;
   timestamp: string;
   toolCall?: ToolCallTrace;
   toolCalls?: ToolCallTrace[];
@@ -109,6 +112,7 @@ export function AssistantChatPage() {
   const [mobileShowList, setMobileShowList] = useState(true);
 
   const [messagesByPhone, setMessagesByPhone] = useState<Record<string, ChatMessage[]>>({});
+  const [allowSend, setAllowSend] = useState(false);
   const [input, setInput] = useState("");
   const [isTyping, setIsTyping] = useState(false);
   const [inspectorData, setInspectorData] = useState<ToolCallTrace | null>(null);
@@ -212,6 +216,8 @@ export function AssistantChatPage() {
             id: r.id,
             sender: r.sender || "bot",
             text: r.content || "",
+            messageType: r.messageType || "text",
+            mediaUrl: r.mediaUrl ?? null,
             timestamp: nowWib(r.createdAt),
             toolCall: tcs[0],
             toolCalls: tcs,
@@ -255,6 +261,13 @@ export function AssistantChatPage() {
             return;
           }
 
+          if (payload?.type === "typing") {
+            if (targetPhone === activePhone) {
+              setIsTyping(Boolean(payload?.data?.isTyping));
+            }
+            return;
+          }
+
           if (payload?.type === "message" && payload?.data?.message) {
             const raw = payload.data.message;
             const tcs: ToolCallTrace[] = Array.isArray(raw.toolCalls) ? raw.toolCalls : [];
@@ -262,6 +275,8 @@ export function AssistantChatPage() {
               id: raw.id,
               sender: raw.sender || "bot",
               text: raw.content || "",
+              messageType: raw.messageType || "text",
+              mediaUrl: raw.mediaUrl ?? null,
               timestamp: nowWib(raw.createdAt),
               toolCall: tcs[0],
               toolCalls: tcs,
@@ -398,29 +413,18 @@ export function AssistantChatPage() {
 
   const handleSend = async (customText?: string) => {
     const q = (customText ?? input).trim();
-    if (!q || isTyping || !activeContact) return;
+    if (!q || isTyping || !activeContact || !allowSend) return;
 
     const targetPhone = activeContact.phone;
     const baseMessages = messagesByPhone[targetPhone]?.length
       ? messagesByPhone[targetPhone]
       : [welcomeMessageFor(activeContact)];
 
-    const userMsg: ChatMessage = {
-      id: "u-temp-" + Date.now(),
-      sender: "user",
-      text: q,
-      timestamp: nowWib(),
-    };
-
-    setMessagesByPhone((prev) => ({
-      ...prev,
-      [targetPhone]: [...baseMessages, userMsg],
-    }));
     if (!customText) setInput("");
     setIsTyping(true);
 
     try {
-      const res = await fetch("/api/v1/hris/assistant/chat", {
+      const res = await fetch("/api/v1/hris/assistant/send", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ phone: targetPhone, text: q }),
@@ -430,75 +434,24 @@ export function AssistantChatPage() {
       const data = json?.data ?? json;
 
       if (!res.ok) {
-        throw new Error(data?.message || "Gagal menghubungi layanan Asisten HRIS");
+        throw new Error(data?.message || "Gagal mengirim pesan ke WhatsApp");
       }
 
-      if (data?.blockedByWhitelist) {
-        const blockedMsg: ChatMessage = {
-          id: "sys-" + Date.now(),
-          sender: "system",
-          text:
-            data.reason ||
-            `Nomor +${targetPhone} diblokir atau tidak aktif di Whitelist Nomor WA.`,
-          timestamp: nowWib(),
-        };
-        setMessagesByPhone((prev) => ({
-          ...prev,
-          [targetPhone]: [...(prev[targetPhone] || baseMessages), blockedMsg],
-        }));
-        return;
-      }
-
-      const toolCalls: ToolCallTrace[] = Array.isArray(data?.toolCalls)
-        ? data.toolCalls
-        : Array.isArray(data?.toolsUsed) && data.toolsUsed.length > 0
-          ? data.toolsUsed.map((name: string) => ({
-              name,
-              params: { phone: targetPhone },
-              result: { handled: true },
-              status: "SUCCESS" as const,
-            }))
-          : [];
-
-      const primaryTool = toolCalls[0];
-      const botMsgId = data?.botMessageId || "b-" + Date.now();
-      const botMsg: ChatMessage = {
-        id: botMsgId,
-        sender: "bot",
-        text:
-          data?.reply ||
-          (data?.handled === false
-            ? data?.reason || "Pesan tidak diproses oleh asisten."
-            : "Maaf, asisten tidak mengembalikan jawaban."),
+      const sentMsg: ChatMessage = {
+        id: data?.id || "admin-" + Date.now(),
+        sender: "admin",
+        text: data?.content || q,
+        messageType: "text",
         timestamp: nowWib(),
-        toolCall: primaryTool,
-        toolCalls,
       };
 
       setMessagesByPhone((prev) => {
         const list = prev[targetPhone] || baseMessages;
-        const reconciled = data?.userMessageId
-          ? list.map((m) => (m.id === userMsg.id ? { ...m, id: data.userMessageId } : m))
-          : list;
-        if (reconciled.some((m) => m.id === botMsg.id)) {
-          return { ...prev, [targetPhone]: reconciled };
-        }
-        return { ...prev, [targetPhone]: [...reconciled, botMsg] };
+        if (list.some((m) => m.id === sentMsg.id)) return prev;
+        return { ...prev, [targetPhone]: [...list, sentMsg] };
       });
-      if (primaryTool) {
-        setInspectorData(primaryTool);
-      }
     } catch (err: any) {
-      const errMsg: ChatMessage = {
-        id: "err-" + Date.now(),
-        sender: "system",
-        text: err?.message || "Terjadi kesalahan saat menghubungi backend Asisten HRIS.",
-        timestamp: nowWib(),
-      };
-      setMessagesByPhone((prev) => ({
-        ...prev,
-        [targetPhone]: [...(prev[targetPhone] || baseMessages), errMsg],
-      }));
+      toast.error(err?.message || "Gagal mengirim pesan ke WhatsApp");
     } finally {
       setIsTyping(false);
     }
@@ -835,156 +788,175 @@ export function AssistantChatPage() {
                 </div>
               )}
 
-              {/* Message Stream */}
+              {/* Message Stream (Patokan Chatbot CS: Masuk di kiri, Balasan Bot/Admin di kanan) */}
               <div className="flex-1 overflow-y-auto p-4 space-y-3.5">
-                {activeMessages.map((m) => (
-                  <div
-                    key={m.id}
-                    className={cn(
-                      "flex gap-2.5 max-w-[85%]",
-                      m.sender === "user"
-                        ? "ml-auto flex-row-reverse"
-                        : m.sender === "system"
-                          ? "mx-auto max-w-[95%]"
-                          : "mr-auto"
-                    )}
-                  >
-                    {m.sender !== "system" && (
-                      <Avatar className="h-7 w-7 shrink-0 text-[10px]">
-                        <AvatarFallback
-                          className={
-                            m.sender === "user"
-                              ? "bg-emerald-600 text-white"
-                              : "bg-muted text-foreground"
-                          }
-                        >
-                          {m.sender === "user" ? (
-                            <User className="h-3.5 w-3.5" />
-                          ) : (
-                            <Bot className="h-3.5 w-3.5 text-emerald-600" />
-                          )}
-                        </AvatarFallback>
-                      </Avatar>
-                    )}
-
-                    <div className="space-y-1.5">
-                      <div
-                        className={cn(
-                          "p-3 rounded-2xl text-xs leading-relaxed whitespace-pre-wrap",
-                          m.sender === "user"
-                            ? "bg-emerald-600 text-white rounded-tr-xs"
-                            : m.sender === "system"
-                              ? "bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20 text-center"
-                              : "bg-muted/70 text-foreground border border-border/60 rounded-tl-xs"
-                        )}
-                      >
-                        <p>{m.text}</p>
-                      </div>
-
-                      {m.toolCalls && m.toolCalls.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5">
-                          {m.toolCalls.map((tc, idx) => (
-                            <button
-                              key={`${m.id}-tc-${idx}`}
-                              onClick={() => setInspectorData(tc)}
-                              className="flex items-center gap-1.5 text-[10px] text-muted-foreground hover:text-foreground bg-muted/40 hover:bg-muted border border-border/60 px-2 py-0.5 rounded cursor-pointer transition-colors"
-                            >
-                              <Terminal className="h-3 w-3 text-emerald-600" />
-                              <span>Tool:</span>
-                              <code className="font-mono font-semibold text-foreground">
-                                {tc.name}
-                              </code>
-                              <Badge
-                                variant={tc.status === "SUCCESS" ? "secondary" : "destructive"}
-                                className="text-[9px] px-1 py-0"
-                              >
-                                {tc.status}
-                              </Badge>
-                            </button>
-                          ))}
-                        </div>
+                {activeMessages.map((m) => {
+                  const isOutgoing = m.sender === "bot" || m.sender === "admin";
+                  return (
+                    <div
+                      key={m.id}
+                      className={cn(
+                        "flex gap-2.5 max-w-[85%]",
+                        isOutgoing
+                          ? "ml-auto flex-row-reverse"
+                          : m.sender === "system"
+                            ? "mx-auto max-w-[95%]"
+                            : "mr-auto"
+                      )}
+                    >
+                      {m.sender !== "system" && (
+                        <Avatar className="h-7 w-7 shrink-0 text-[10px]">
+                          <AvatarFallback
+                            className={
+                              isOutgoing
+                                ? "bg-emerald-600 text-white"
+                                : "bg-muted text-foreground"
+                            }
+                          >
+                            {isOutgoing ? (
+                              <Bot className="h-3.5 w-3.5" />
+                            ) : (
+                              <User className="h-3.5 w-3.5" />
+                            )}
+                          </AvatarFallback>
+                        </Avatar>
                       )}
 
-                      <p className="text-[9px] text-muted-foreground px-1">{m.timestamp}</p>
+                      <div className="space-y-1.5">
+                        <div
+                          className={cn(
+                            "p-3 rounded-2xl text-xs leading-relaxed whitespace-pre-wrap",
+                            isOutgoing
+                              ? "bg-emerald-600 text-white rounded-tr-xs"
+                              : m.sender === "system"
+                                ? "bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20 text-center"
+                                : "bg-muted/70 text-foreground border border-border/60 rounded-tl-xs"
+                          )}
+                        >
+                          {m.mediaUrl && m.messageType === "image" && (
+                            <a
+                              href={m.mediaUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="block mb-2 overflow-hidden rounded-lg border border-black/10"
+                            >
+                              <img
+                                src={m.mediaUrl}
+                                alt="Lampiran WhatsApp"
+                                className="max-h-56 w-auto object-cover rounded-lg"
+                              />
+                            </a>
+                          )}
+                          {m.mediaUrl && m.messageType !== "image" && (
+                            <a
+                              href={m.mediaUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 underline font-medium mb-1.5"
+                            >
+                              <FileText className="h-3.5 w-3.5 shrink-0" />
+                              Lihat Lampiran ({m.messageType || "file"})
+                            </a>
+                          )}
+                          <p>{m.text}</p>
+                        </div>
+
+                        {m.toolCalls && m.toolCalls.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 justify-end">
+                            {m.toolCalls.map((tc, idx) => (
+                              <button
+                                key={`${m.id}-tc-${idx}`}
+                                onClick={() => setInspectorData(tc)}
+                                className="flex items-center gap-1.5 text-[10px] text-muted-foreground hover:text-foreground bg-muted/40 hover:bg-muted border border-border/60 px-2 py-0.5 rounded cursor-pointer transition-colors"
+                              >
+                                <Terminal className="h-3 w-3 text-emerald-600" />
+                                <span>Tool:</span>
+                                <code className="font-mono font-semibold text-foreground">
+                                  {tc.name}
+                                </code>
+                                <Badge
+                                  variant={tc.status === "SUCCESS" ? "secondary" : "destructive"}
+                                  className="text-[9px] px-1 py-0"
+                                >
+                                  {tc.status}
+                                </Badge>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        <p
+                          className={cn(
+                            "text-[9px] text-muted-foreground px-1",
+                            isOutgoing && "text-right"
+                          )}
+                        >
+                          {m.sender === "admin"
+                            ? `Admin · ${m.timestamp}`
+                            : m.sender === "bot"
+                              ? `Bot AI · ${m.timestamp}`
+                              : m.timestamp}
+                        </p>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
 
                 {isTyping && (
-                  <div className="flex gap-2.5 max-w-[80%]">
+                  <div className="flex gap-2.5 max-w-[80%] ml-auto flex-row-reverse">
                     <Avatar className="h-7 w-7 shrink-0 text-[10px]">
-                      <AvatarFallback className="bg-muted text-foreground">
-                        <Bot className="h-3.5 w-3.5 text-emerald-600 animate-pulse" />
+                      <AvatarFallback className="bg-emerald-600 text-white">
+                        <Bot className="h-3.5 w-3.5 animate-pulse" />
                       </AvatarFallback>
                     </Avatar>
-                    <div className="bg-muted/60 p-3 rounded-2xl rounded-tl-xs text-xs text-muted-foreground flex items-center gap-1">
+                    <div className="bg-emerald-600/15 p-3 rounded-2xl rounded-tr-xs text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-1">
                       <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-ping mr-1" />
-                      Asisten sedang memeriksa data HRIS...
+                      Mengirim pesan ke WhatsApp...
                     </div>
                   </div>
                 )}
                 <div ref={scrollRef} />
               </div>
 
-              {/* Quick Prompt Chips */}
-              <div className="px-4 py-2 bg-muted/20 border-t border-border/40 flex items-center gap-1.5 overflow-x-auto text-[11px]">
-                <span className="text-muted-foreground font-medium shrink-0 flex items-center gap-1">
-                  <Sparkles className="h-3 w-3 text-emerald-600" /> Contoh:
+              {/* Toggle Kirim Pesan ON/OFF & Composer */}
+              <div className="px-3.5 py-2 bg-muted/20 border-t border-border/50 flex items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <Switch
+                    id="assistant-allow-send"
+                    checked={allowSend}
+                    onCheckedChange={setAllowSend}
+                  />
+                  <label
+                    htmlFor="assistant-allow-send"
+                    className="text-xs font-medium text-foreground cursor-pointer select-none"
+                  >
+                    Kirim Pesan ke WhatsApp
+                  </label>
+                </div>
+                <span className="text-[11px] text-muted-foreground">
+                  {allowSend ? "Aktif (Balas manual ke WA)" : "OFF (Mode Pantau Real-Time)"}
                 </span>
-                <button
-                  onClick={() => handleSend("Berapa sisa cuti tahunan saya?")}
-                  className="px-2.5 py-1 bg-background hover:bg-muted rounded-full border border-border/60 text-muted-foreground hover:text-foreground whitespace-nowrap cursor-pointer transition-colors"
-                >
-                  Sisa Cuti Saya
-                </button>
-                <button
-                  onClick={() => handleSend("Bagaimana rekap presensi saya bulan ini?")}
-                  className="px-2.5 py-1 bg-background hover:bg-muted rounded-full border border-border/60 text-muted-foreground hover:text-foreground whitespace-nowrap cursor-pointer transition-colors"
-                >
-                  Rekap Presensi Saya
-                </button>
-                <button
-                  onClick={() => handleSend("Cek slip gaji terbaru saya")}
-                  className="px-2.5 py-1 bg-background hover:bg-muted rounded-full border border-border/60 text-muted-foreground hover:text-foreground whitespace-nowrap cursor-pointer transition-colors"
-                >
-                  Slip Gaji Terbaru
-                </button>
-                {activeContact.isHrOrManager && (
-                  <>
-                    <button
-                      onClick={() => handleSend("Bagaimana rekap presensi seluruh karyawan hari ini?")}
-                      className="px-2.5 py-1 bg-background hover:bg-muted rounded-full border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 whitespace-nowrap cursor-pointer transition-colors"
-                    >
-                      Presensi Hari Ini
-                    </button>
-                    <button
-                      onClick={() => handleSend("Ada pengajuan cuti atau izin yang menunggu persetujuan?")}
-                      className="px-2.5 py-1 bg-background hover:bg-muted rounded-full border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 whitespace-nowrap cursor-pointer transition-colors"
-                    >
-                      Pengajuan Menunggu
-                    </button>
-                  </>
-                )}
               </div>
 
-              {/* Chat Input */}
-              <div className="p-3 border-t border-border/60 bg-background flex items-center gap-2">
-                <Input
-                  value={input}
-                  onChange={(e) => setInput(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && handleSend()}
-                  placeholder={`Kirim pesan sebagai ${activeContact.employeeName} (+${activeContact.phone})...`}
-                  className="text-xs flex-1"
-                />
-                <Button
-                  size="sm"
-                  onClick={() => handleSend()}
-                  disabled={!input.trim() || isTyping}
-                  className="gap-1.5 px-3"
-                >
-                  <Send className="h-3.5 w-3.5" />
-                </Button>
-              </div>
+              {allowSend && (
+                <div className="p-3 border-t border-border/60 bg-background flex items-center gap-2">
+                  <Input
+                    value={input}
+                    onChange={(e) => setInput(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && handleSend()}
+                    placeholder={`Kirim pesan WA ke ${activeContact.employeeName} (+${activeContact.phone})...`}
+                    className="text-xs flex-1"
+                  />
+                  <Button
+                    size="sm"
+                    onClick={() => handleSend()}
+                    disabled={!input.trim() || isTyping}
+                    className="gap-1.5 px-3"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              )}
             </>
           )}
         </Card>

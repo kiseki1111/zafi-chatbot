@@ -1,5 +1,8 @@
-import { Body, Controller, Delete, ForbiddenException, Get, Optional, Param, Patch, Post, Query, Req, Sse, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Optional, Param, Patch, Post, Query, Req, Sse, UseGuards } from '@nestjs/common';
+import { ModuleRef } from '@nestjs/core';
 import { EMPTY, Observable } from 'rxjs';
+import { PrismaService } from '../../core/prisma/prisma.service';
+import { WahaService } from '../../modules/waha/waha.service';
 import { HrisService } from './hris.service';
 import { HrisAssistantService } from './hris-assistant.service';
 import { HrisWhitelistService } from './hris-whitelist.service';
@@ -18,6 +21,8 @@ export class HrisController {
     private readonly hrisService: HrisService,
     @Optional() private readonly hrisAssistant?: HrisAssistantService,
     @Optional() private readonly hrisWhitelist?: HrisWhitelistService,
+    @Optional() private readonly prisma?: PrismaService,
+    @Optional() private readonly moduleRef?: ModuleRef,
   ) {}
 
   private requireStaff(req: any): string | null {
@@ -143,6 +148,48 @@ export class HrisController {
       body?.text || '',
       'dashboard',
     );
+  }
+
+  /** Kirim pesan manual dari Dashboard langsung ke WhatsApp karyawan via sesi asisten-* */
+  @Post('assistant/send')
+  async assistantSend(
+    @Req() req: any,
+    @Body() body: { phone: string; text: string },
+  ) {
+    const tenantId = this.requireStaff(req);
+    const text = String(body?.text || '').trim();
+    const rawPhone = String(body?.phone || '').trim();
+    if (!tenantId || !rawPhone || !text) {
+      throw new BadRequestException('Nomor tujuan dan teks pesan wajib diisi.');
+    }
+    const cleanPhone = rawPhone.replace(/\D/g, '').replace(/^0/, '62');
+    const session = this.prisma
+      ? await this.prisma.whatsappInstance.findFirst({
+          where: {
+            tenantId,
+            instanceName: { startsWith: 'asisten-' },
+            status: 'WORKING',
+          },
+        })
+      : null;
+
+    if (!session) {
+      throw new BadRequestException(
+        'Sesi WhatsApp Asisten belum terhubung. Scan QR Asisten di Pengaturan terlebih dahulu.',
+      );
+    }
+
+    const wahaService = this.moduleRef?.get(WahaService, { strict: false });
+    if (!wahaService) {
+      throw new BadRequestException('Layanan WAHA tidak tersedia.');
+    }
+
+    await wahaService.sendText(session.instanceName, `${cleanPhone}@c.us`, text);
+    const saved = this.hrisAssistant
+      ? await this.hrisAssistant.recordAdminMessage(tenantId, cleanPhone, text)
+      : { id: `admin-${Date.now()}`, phone: cleanPhone, content: text };
+
+    return { sent: true, ...saved };
   }
 
   // --- Whitelist Nomor WA Asisten HR & Finance (per-tenant) ---

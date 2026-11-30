@@ -32,15 +32,18 @@ export interface HrisAssistantReply {
 }
 
 export interface AssistantStreamEvent {
-  type: 'message' | 'reset';
+  type: 'message' | 'reset' | 'typing';
   data: {
     tenantId: string;
     phone: string;
+    isTyping?: boolean;
     message?: {
       id: string;
       phone: string;
-      sender: 'user' | 'bot' | 'system';
+      sender: 'user' | 'bot' | 'admin' | 'system';
       content: string;
+      messageType?: string;
+      mediaUrl?: string | null;
       toolCalls?: HrisAssistantToolCall[] | null;
       source: string;
       createdAt: string;
@@ -115,8 +118,10 @@ export class HrisAssistantService {
     return rows.reverse().map((r) => ({
       id: r.id,
       phone: r.phone,
-      sender: r.sender as 'user' | 'bot' | 'system',
+      sender: r.sender as 'user' | 'bot' | 'admin' | 'system',
       content: r.content,
+      messageType: (r as any).messageType || 'text',
+      mediaUrl: (r as any).mediaUrl ?? null,
       toolCalls: Array.isArray(r.toolCalls) ? (r.toolCalls as unknown as HrisAssistantToolCall[]) : null,
       source: r.source,
       createdAt: r.createdAt.toISOString(),
@@ -126,12 +131,15 @@ export class HrisAssistantService {
   private async persistAndEmit(
     tenantId: string,
     phone: string,
-    sender: 'user' | 'bot' | 'system',
+    sender: 'user' | 'bot' | 'admin' | 'system',
     content: string,
     source: string,
     toolCalls?: HrisAssistantToolCall[],
+    media?: { messageType?: string; mediaUrl?: string | null },
   ): Promise<string> {
     const canonical = this.canonicalPhone(phone) || phone;
+    const messageType = media?.messageType || 'text';
+    const mediaUrl = media?.mediaUrl ?? null;
     let id = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     let createdAt = new Date().toISOString();
 
@@ -143,6 +151,8 @@ export class HrisAssistantService {
             phone: canonical,
             sender,
             content,
+            messageType,
+            mediaUrl,
             source,
             ...(toolCalls && toolCalls.length > 0 ? { toolCalls: toolCalls as any } : {}),
           },
@@ -164,6 +174,8 @@ export class HrisAssistantService {
           phone: canonical,
           sender,
           content,
+          messageType,
+          mediaUrl,
           toolCalls: toolCalls && toolCalls.length > 0 ? toolCalls : null,
           source,
           createdAt,
@@ -172,6 +184,72 @@ export class HrisAssistantService {
     });
 
     return id;
+  }
+
+  /** Catat pesan manual yang dikirim Admin dari dashboard ke WhatsApp karyawan. */
+  async recordAdminMessage(tenantId: string, phone: string, text: string) {
+    const id = await this.persistAndEmit(tenantId, phone, 'admin', text, 'dashboard');
+    return { id, phone: this.canonicalPhone(phone) || phone, content: text };
+  }
+
+  /** Pancarkan status mengetik (typing) ke stream SSE dashboard. */
+  emitTyping(tenantId: string, phone: string, isTyping: boolean): void {
+    const canonical = this.canonicalPhone(phone) || phone;
+    this.events$.next({
+      type: 'typing',
+      data: { tenantId, phone: canonical, isTyping },
+    });
+  }
+
+  /** Simpan & pancarkan pesan masuk WhatsApp langsung saat diterima (sebelum debounce 15 detik). */
+  async recordIncomingMessageIfWhitelisted(
+    tenantId: string,
+    chatIdOrPhone: string,
+    rawText: string,
+    media?: { messageType?: string; mediaUrl?: string | null },
+  ): Promise<{ allowed: boolean; id?: string }> {
+    const phone = this.normalizePhone(chatIdOrPhone);
+    if (!tenantId || !phone) return { allowed: false };
+
+    let text = (rawText || '').trim();
+    if (!text && media?.mediaUrl) {
+      text =
+        media.messageType === 'image'
+          ? '[Mengirim gambar]'
+          : media.messageType === 'document'
+            ? '[Mengirim dokumen]'
+            : '[Mengirim media]';
+    }
+    if (!text) return { allowed: false };
+
+    if (this.prisma?.hrisAssistantContact) {
+      const canonical = this.canonicalPhone(phone);
+      const candidates = Array.from(
+        new Set(
+          [phone, canonical, canonical.startsWith('62') ? '0' + canonical.slice(2) : ''].filter(
+            Boolean,
+          ),
+        ),
+      );
+      const contact = await this.prisma.hrisAssistantContact.findFirst({
+        where: { tenantId, phone: { in: candidates } },
+        select: { id: true, enabled: true },
+      });
+      if (!contact || !contact.enabled) {
+        return { allowed: false };
+      }
+    }
+
+    const id = await this.persistAndEmit(
+      tenantId,
+      phone,
+      'user',
+      text,
+      'whatsapp',
+      undefined,
+      media,
+    );
+    return { allowed: true, id };
   }
 
   /** Normalisasi chatId WhatsApp menjadi nomor telepon bersih. */
@@ -193,8 +271,18 @@ export class HrisAssistantService {
     chatIdOrPhone: string,
     rawText: string,
     source: 'whatsapp' | 'dashboard' = 'whatsapp',
+    media?: { messageType?: string; mediaUrl?: string | null },
+    options?: { skipUserPersist?: boolean },
   ): Promise<HrisAssistantReply> {
-    const text = (rawText || '').trim();
+    let text = (rawText || '').trim();
+    if (!text && media?.mediaUrl) {
+      text =
+        media.messageType === 'image'
+          ? '[Mengirim gambar]'
+          : media.messageType === 'document'
+            ? '[Mengirim dokumen]'
+            : '[Mengirim media]';
+    }
     if (!tenantId || !text) {
       return { handled: false };
     }
@@ -295,7 +383,17 @@ export class HrisAssistantService {
       };
     }
 
-    const userMessageId = await this.persistAndEmit(tenantId, phone, 'user', text, source);
+    const userMessageId = options?.skipUserPersist
+      ? undefined
+      : await this.persistAndEmit(
+          tenantId,
+          phone,
+          'user',
+          text,
+          source,
+          undefined,
+          media,
+        );
 
     if (!this.openai) {
       const reply = 'Maaf, layanan AI Asisten HRD sedang belum dikonfigurasi.';
