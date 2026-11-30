@@ -180,6 +180,49 @@ describe('HrisService - resolusi per-tenant lewat SSO Console, fail-closed', () 
       expect(consoleCalls).toHaveLength(1);
     });
 
+    it('timeout sementara ke Console di-retry sekali dan berhasil tanpa error palsu', async () => {
+      let consoleAttempts = 0;
+      (axios.get as jest.Mock).mockImplementation((url: string) => {
+        if (url.includes('/sso/hris-access/')) {
+          consoleAttempts += 1;
+          if (consoleAttempts === 1) {
+            return Promise.reject(Object.assign(new Error('timeout of 10000ms exceeded'), { code: 'ECONNABORTED' }));
+          }
+          return Promise.resolve({
+            data: { allowed: true, hrisUrl: 'http://hris-tenant-a.test', secret: 'secret-tenant-a', message: null },
+          });
+        }
+        return Promise.resolve({ data: { success: true, data: { nik: 'NIK001' } } });
+      });
+
+      const result = await service.lookupKaryawan('tenant-a', '628123');
+      expect(consoleAttempts).toBe(2);
+      expect(result).toEqual({ success: true, data: { nik: 'NIK001' } });
+    });
+
+    it('Console timeout penuh tidak di-cache sebagai null dan menandai unreachable: true', async () => {
+      let consoleAttempts = 0;
+      (axios.get as jest.Mock).mockImplementation((url: string) => {
+        if (url.includes('/sso/hris-access/')) {
+          consoleAttempts += 1;
+          if (consoleAttempts <= 2) {
+            return Promise.reject(Object.assign(new Error('timeout of 10000ms exceeded'), { code: 'ECONNABORTED' }));
+          }
+          return Promise.resolve({
+            data: { allowed: true, hrisUrl: 'http://hris-tenant-a.test', secret: 'secret-tenant-a', message: null },
+          });
+        }
+        return Promise.resolve({ data: { success: true, data: { nik: 'NIK001' } } });
+      });
+
+      const first = await service.lookupKaryawan('tenant-a', '628123');
+      expect(first).toMatchObject({ success: false, unreachable: true });
+
+      const second = await service.lookupKaryawan('tenant-a', '628123');
+      expect(consoleAttempts).toBe(3);
+      expect(second).toEqual({ success: true, data: { nik: 'NIK001' } });
+    });
+
     it('HRIS down/timeout setelah resolusi berhasil: dibalas gagal aman, bukan exception', async () => {
       (axios.get as jest.Mock).mockImplementation((url: string) => {
         if (url.includes('/sso/hris-access/')) {

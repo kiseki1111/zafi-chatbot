@@ -84,6 +84,20 @@ describe('HrisAssistantService (Per-Tenant AI Asisten HRD - Opsi B)', () => {
     expect(mockOpenAI.chat.completions.create).not.toHaveBeenCalled();
   });
 
+  it('membedakan gangguan koneksi Console/HRIS (unreachable) dari belum terhubung di Console', async () => {
+    mockHrisService.lookupKaryawan.mockResolvedValueOnce({
+      success: false,
+      unreachable: true,
+      message: 'Koneksi ke ZAF Console sedang bermasalah atau timeout.',
+    });
+
+    const res = await service.handleMessage('tenant-a', '628111@c.us', 'halo');
+    expect(res.handled).toBe(true);
+    expect(res.reply).toContain('lambat/terganggu');
+    expect(res.reply).not.toContain('belum aktif');
+    expect(mockOpenAI.chat.completions.create).not.toHaveBeenCalled();
+  });
+
   it('mengabaikan (handled: false) jika nomor pengirim bukan karyawan terdaftar di HRIS tenant', async () => {
     mockHrisService.lookupKaryawan.mockResolvedValueOnce({
       success: false,

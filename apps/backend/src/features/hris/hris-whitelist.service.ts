@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../core/prisma/prisma.service';
 import { HrisService } from './hris.service';
 
@@ -35,6 +35,8 @@ export interface WhitelistListResponse {
 
 @Injectable()
 export class HrisWhitelistService {
+  private readonly logger = new Logger(HrisWhitelistService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly hrisService: HrisService,
@@ -182,6 +184,9 @@ export class HrisWhitelistService {
       },
     });
 
+    this.logger.log(
+      `[HrisWhitelist] Upsert kontak tenant=${tenantId} phone=${saved.phone} nik=${saved.nik || '-'} enabled=${saved.enabled}`,
+    );
     return this.toDto(saved);
   }
 
@@ -190,6 +195,7 @@ export class HrisWhitelistService {
       throw new BadRequestException('Tenant ID tidak ditemukan.');
     }
 
+    const startedAt = Date.now();
     const hrisRes = await this.hrisService.getEmployeesList(tenantId);
     const rawList: any[] = hrisRes?.data?.data || hrisRes?.data || [];
     const employees = Array.isArray(rawList) ? rawList : [];
@@ -226,6 +232,9 @@ export class HrisWhitelistService {
       syncedCount++;
     }
 
+    this.logger.log(
+      `[HrisWhitelist] Sync HRIS tenant=${tenantId} hrisOk=${hrisRes?.success !== false} fetched=${employees.length} synced=${syncedCount} (${Date.now() - startedAt}ms)`,
+    );
     const listData = await this.list(tenantId);
     return { ...listData, syncedCount };
   }
@@ -260,6 +269,9 @@ export class HrisWhitelistService {
       where: { id: existing.id },
       data,
     });
+    this.logger.log(
+      `[HrisWhitelist] Toggle kontak tenant=${tenantId} phone=${updated.phone} enabled=${updated.enabled}`,
+    );
     return this.toDto(updated);
   }
 
@@ -275,6 +287,7 @@ export class HrisWhitelistService {
     }
 
     await this.prisma.hrisAssistantContact.delete({ where: { id: existing.id } });
+    this.logger.log(`[HrisWhitelist] Hapus kontak tenant=${tenantId} phone=${existing.phone}`);
     return { deleted: true, id: existing.id };
   }
 }

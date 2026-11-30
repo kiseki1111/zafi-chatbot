@@ -218,6 +218,7 @@ export class AuthService {
       this.configService.get<string>('CONSOLE_API_URL') ||
       'http://localhost:17342';
 
+    const startedAt = Date.now();
     try {
       const res = await axios.post<ConsoleSsoVerifyResult>(
         `${consoleApiUrl}/api/integration/v1/sso/verify`,
@@ -227,12 +228,15 @@ export class AuthService {
           headers: { Authorization: `Bearer ${ssoKey}`, 'X-Forwarded-For': ipAddress },
         },
       );
+      this.logger.log(
+        `[SSO] verifyWithConsole OK (${consoleApiUrl}) valid=${res.data?.valid} entitled=${res.data?.entitled} customerId=${res.data?.customerId ?? 'null'} chatbotTenantId=${res.data?.chatbotTenantId ?? 'null'} (${Date.now() - startedAt}ms)`,
+      );
       return res.data;
     } catch (error: any) {
       const status = error?.response?.status;
       const code = error?.code || error?.message || 'UNKNOWN';
       this.logger.warn(
-        `[SSO] verifyWithConsole gagal (${consoleApiUrl}): status=${status ?? 'none'} err=${code}`,
+        `[SSO] verifyWithConsole gagal (${consoleApiUrl}): status=${status ?? 'none'} err=${code} (${Date.now() - startedAt}ms)`,
       );
       return null;
     }
@@ -256,6 +260,7 @@ export class AuthService {
     let tenant = await this.prisma.tenant.findUnique({
       where: { consoleCustomerId: customerId },
     });
+    const created = !tenant;
     if (!tenant) {
       tenant = await this.prisma.tenant.create({
         data: { name: customerName || 'Toko Baru', consoleCustomerId: customerId },
@@ -266,10 +271,18 @@ export class AuthService {
         'Gagal menyiapkan tenant untuk pelanggan ini.',
       );
     }
+    this.logger.log(
+      `[SSO] autoProvisionTenant customerId=${customerId} tenantId=${tenant.id} created=${created}`,
+    );
     // Lapor ke Console supaya login berikutnya langsung dapat chatbotTenantId (tanpa auto-provision
     // ulang). Gagal lapor tidak boleh membatalkan login yang sudah berhasil -- percobaan berikutnya
     // akan retry otomatis lewat idempotency di atas.
-    await this.notifyConsoleTenantLinked(customerId, tenant.id).catch(() => null);
+    await this.notifyConsoleTenantLinked(customerId, tenant.id).catch((err) => {
+      this.logger.warn(
+        `[SSO] notifyConsoleTenantLinked gagal customerId=${customerId} tenantId=${tenant.id}: ${err?.code || err?.message || err}`,
+      );
+      return null;
+    });
     return tenant.id;
   }
 

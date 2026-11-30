@@ -291,6 +291,10 @@ export class HrisAssistantService {
     if (!phone) {
       return { handled: false };
     }
+    const startedAt = Date.now();
+    this.logger.log(
+      `[HrisAssistant] Masuk pesan tenant=${tenantId} phone=${this.canonicalPhone(phone) || phone} source=${source} len=${text.length} hasMedia=${Boolean(media?.mediaUrl)}`,
+    );
 
     // 0. Penegakan Whitelist Nomor WA (per-tenant)
     let whitelistedContact: { id: string; phone: string; name: string; nik: string | null; enabled: boolean } | null =
@@ -339,29 +343,50 @@ export class HrisAssistantService {
     }
 
     // 1. Verifikasi nomor pengirim ke HRIS milik tenant ini (resolusi SSO per-tenant)
+    const lookupStart = Date.now();
     let lookup = await this.hrisService.lookupKaryawan(tenantId, phone);
     if ((!lookup?.success || !lookup?.data) && whitelistedContact?.nik) {
       const msg = String(lookup?.message || '');
-      if (!msg.toLowerCase().includes('belum dikonfigurasi')) {
+      if (!lookup?.unreachable && !msg.toLowerCase().includes('belum dikonfigurasi')) {
+        this.logger.log(
+          `[HrisAssistant] Lookup via phone gagal, fallback via NIK tenant=${tenantId} nik=${whitelistedContact.nik}`,
+        );
         lookup = await this.hrisService.lookupKaryawan(tenantId, undefined, whitelistedContact.nik);
       }
     }
+    const lookupMs = Date.now() - lookupStart;
     if (!lookup?.success || !lookup?.data) {
       const msg = String(lookup?.message || '');
+      if (lookup?.unreachable) {
+        this.logger.warn(
+          `[HrisAssistant] Lookup HRIS/Console unreachable tenant=${tenantId} phone=${phone} err="${msg}" (${lookupMs}ms)`,
+        );
+        return {
+          handled: true,
+          reply: 'Maaf, koneksi ke server ZAF Console atau HRIS sedang lambat/terganggu. Silakan coba kirim pesan lagi sebentar.',
+        };
+      }
       if (msg.toLowerCase().includes('belum dikonfigurasi')) {
+        this.logger.warn(
+          `[HrisAssistant] HRIS tenant=${tenantId} belum terhubung/aktif di Console (${lookupMs}ms)`,
+        );
         return {
           handled: true,
           reply: 'Integrasi HRIS untuk perusahaan Anda belum aktif atau belum terhubung di ZAF Console.',
         };
       }
-      this.logger.log(`[HrisAssistant] Nomor ${phone} tidak terdaftar di HRIS tenant ${tenantId}, diabaikan.`);
+      this.logger.log(`[HrisAssistant] Nomor ${phone} tidak terdaftar di HRIS tenant ${tenantId} (${lookupMs}ms), diabaikan.`);
       return { handled: false };
     }
 
     const employee = this.extractIdentity(lookup.data);
     if (!employee.nik) {
+      this.logger.warn(`[HrisAssistant] Data lookup HRIS tenant=${tenantId} phone=${phone} tidak punya NIK.`);
       return { handled: false };
     }
+    this.logger.log(
+      `[HrisAssistant] Identitas terverifikasi tenant=${tenantId} nik=${employee.nik} role=${employee.isHrOrManager ? 'HR/Mgr' : 'Staff'} dept="${employee.department || '-'}" (${lookupMs}ms)`,
+    );
 
     const memKey = `${tenantId}:${phone}`;
     if (/^\/?(reset|mulai ulang)$/i.test(text)) {
@@ -449,12 +474,17 @@ export class HrisAssistantService {
           } catch {
             args = {};
           }
+          const toolStart = Date.now();
           const result = await this.executeTool(tenantId, employee, fnName, args);
+          const toolStatus = result?.success === false ? 'ERROR' : 'SUCCESS';
+          this.logger.log(
+            `[HrisAssistant] Tool ${fnName} tenant=${tenantId} nik=${employee.nik} args=${JSON.stringify(args)} status=${toolStatus} (${Date.now() - toolStart}ms)`,
+          );
           toolCalls.push({
             name: fnName,
             params: args,
             result,
-            status: result?.success === false ? 'ERROR' : 'SUCCESS',
+            status: toolStatus,
           });
           messages.push({
             role: 'tool',
@@ -502,6 +532,10 @@ export class HrisAssistantService {
       finalReply,
       source,
       toolCalls,
+    );
+
+    this.logger.log(
+      `[HrisAssistant] Selesai tenant=${tenantId} nik=${employee.nik} tools=[${toolsUsed.join(',') || '-'}] replyLen=${finalReply.length} totalMs=${Date.now() - startedAt}`,
     );
 
     return {

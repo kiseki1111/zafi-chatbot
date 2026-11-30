@@ -10,11 +10,16 @@ import { Switch } from "@/components/ui/switch";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
   Bot,
   Send,
   User,
   Terminal,
-  Zap,
   RotateCcw,
   Search,
   ShieldCheck,
@@ -118,7 +123,7 @@ export function AssistantChatPage() {
   const [inspectorData, setInspectorData] = useState<ToolCallTrace | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  const loadWhitelist = async (showToast = false) => {
+  const loadWhitelist = async () => {
     setIsLoadingWhitelist(true);
     try {
       const res = await fetch("/api/v1/hris/whitelist");
@@ -156,12 +161,8 @@ export function AssistantChatPage() {
         const firstActive = items.find((i) => i.enabled) || items[0];
         return firstActive?.phone || "";
       });
-
-      if (showToast) {
-        toast.success(`Memuat ${items.length} nomor dari Whitelist Nomor WA`);
-      }
     } catch {
-      if (showToast) toast.error("Gagal memuat daftar whitelist");
+      // ignore initial load error
     } finally {
       setIsLoadingWhitelist(false);
     }
@@ -191,7 +192,7 @@ export function AssistantChatPage() {
   };
 
   useEffect(() => {
-    loadWhitelist(false);
+    loadWhitelist();
     loadAssistantSession();
   }, [user?.tenantId]);
 
@@ -228,11 +229,6 @@ export function AssistantChatPage() {
           ...prev,
           [activePhone]: mapped,
         }));
-
-        const lastWithTool = [...mapped].reverse().find((m) => m.toolCall);
-        if (lastWithTool?.toolCall) {
-          setInspectorData(lastWithTool.toolCall);
-        }
       })
       .catch(() => null);
 
@@ -310,10 +306,6 @@ export function AssistantChatPage() {
                   : w
               )
             );
-
-            if (targetPhone === activePhone && tcs[0]) {
-              setInspectorData(tcs[0]);
-            }
           }
         } catch {
           // ignore malformed SSE event
@@ -379,7 +371,7 @@ export function AssistantChatPage() {
       const json = await res.json();
       const payload = json?.data ?? json;
       if (Array.isArray(payload?.items) && payload.items.length > 0) {
-        await loadWhitelist(false);
+        await loadWhitelist();
         toast.success(`${payload.syncedCount ?? payload.items.length} kontak whitelist disinkronkan dari HRIS`);
       } else {
         toast.error("Tidak ada data karyawan dengan nomor WhatsApp dari HRIS.");
@@ -499,17 +491,6 @@ export function AssistantChatPage() {
           <Button
             variant="outline"
             size="sm"
-            onClick={() => loadWhitelist(true)}
-            disabled={isLoadingWhitelist}
-            className="h-7 px-2 text-[11px] gap-1"
-            title="Muat ulang daftar whitelist"
-          >
-            <RefreshCw className={cn("h-3 w-3", isLoadingWhitelist && "animate-spin")} />
-            <span className="hidden sm:inline">Refresh</span>
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
             onClick={() => setView("wa_whitelist")}
             className="h-7 px-2.5 text-[11px] gap-1"
           >
@@ -520,7 +501,7 @@ export function AssistantChatPage() {
         </div>
       </div>
 
-      {/* ===== Main 3-Column Layout (Patokan: Bot WhatsApp) ===== */}
+      {/* ===== Main 2-Column Layout (Patokan: Bot WhatsApp) ===== */}
       <div className="flex-1 flex gap-3 min-h-0">
         {/* ----- Left: Whitelist Contact List ----- */}
         <Card
@@ -960,68 +941,54 @@ export function AssistantChatPage() {
             </>
           )}
         </Card>
+      </div>
 
-        {/* ----- Right: Tool Call Inspector Panel ----- */}
-        <div className="hidden lg:flex w-80 bg-card rounded-xl border border-border/80 shadow-xs p-4 flex-col space-y-3.5 shrink-0">
-          <div className="flex items-center gap-2 border-b border-border/60 pb-3">
-            <Terminal className="h-4 w-4 text-emerald-600" />
-            <h3 className="font-semibold text-xs text-foreground">Inspector Pemanggilan Tool</h3>
-          </div>
-
-          {inspectorData ? (
-            <div className="space-y-3 text-xs flex-1 overflow-y-auto">
-              <div className="p-2.5 rounded bg-muted/50 border border-border/60 space-y-1">
-                <span className="text-muted-foreground text-[10px]">Fungsi Yang Dijalankan:</span>
-                <p className="font-mono font-bold text-foreground">{inspectorData.name}</p>
-                <div className="pt-1">
-                  <Badge
-                    variant={inspectorData.status === "SUCCESS" ? "default" : "destructive"}
-                    className="text-[9px]"
-                  >
-                    Status: {inspectorData.status}
-                  </Badge>
+      {/* ponytail: Opsi 2 — detail tool call dibuka on-demand lewat dialog saat chip Tool diklik */}
+      <Dialog
+        open={Boolean(inspectorData)}
+        onOpenChange={(open) => {
+          if (!open) setInspectorData(null);
+        }}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-sm">
+              <Terminal className="h-4 w-4 text-emerald-600" />
+              Detail Pemanggilan Tool
+            </DialogTitle>
+          </DialogHeader>
+          {inspectorData && (
+            <div className="space-y-3 text-xs">
+              <div className="p-2.5 rounded bg-muted/50 border border-border/60 flex items-center justify-between gap-2">
+                <div>
+                  <span className="text-muted-foreground text-[10px]">Fungsi Yang Dijalankan:</span>
+                  <p className="font-mono font-bold text-foreground">{inspectorData.name}</p>
                 </div>
+                <Badge
+                  variant={inspectorData.status === "SUCCESS" ? "default" : "destructive"}
+                  className="text-[10px]"
+                >
+                  {inspectorData.status}
+                </Badge>
               </div>
 
               <div className="space-y-1">
                 <span className="text-muted-foreground text-[10px]">Parameter Input Tool:</span>
-                <pre className="bg-muted/40 p-2 rounded border font-mono text-[10px] text-foreground overflow-x-auto">
+                <pre className="bg-muted/40 p-2.5 rounded border font-mono text-[11px] text-foreground overflow-x-auto max-h-40">
                   {JSON.stringify(inspectorData.params, null, 2)}
                 </pre>
               </div>
 
               <div className="space-y-1">
                 <span className="text-muted-foreground text-[10px]">Hasil Respons Dari Backend:</span>
-                <pre className="bg-muted/40 p-2 rounded border font-mono text-[10px] text-foreground overflow-x-auto max-h-72">
+                <pre className="bg-muted/40 p-2.5 rounded border font-mono text-[11px] text-foreground overflow-x-auto max-h-64">
                   {JSON.stringify(inspectorData.result, null, 2)}
                 </pre>
               </div>
             </div>
-          ) : (
-            <div className="flex-1 flex flex-col items-center justify-center text-center p-4 text-muted-foreground space-y-2">
-              <Zap className="h-8 w-8 text-muted-foreground/40" />
-              <p className="text-xs">
-                Kirim pesan ke Asisten untuk melihat tracing pemanggilan tool HRIS secara real-time di sini.
-              </p>
-            </div>
           )}
-
-          <div className="pt-2 border-t border-border/60 text-[10px] text-muted-foreground space-y-1">
-            <div className="flex items-center justify-between">
-              <span>Penegakan Whitelist:</span>
-              <span className="text-emerald-600 font-semibold">Aktif ({activeCount}/{whitelist.length})</span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span>Model LLM:</span>
-              <span className="font-mono text-foreground font-semibold">gpt-4o-mini</span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span>Enkripsi Token:</span>
-              <span className="text-emerald-600 font-semibold">HS256 Verified</span>
-            </div>
-          </div>
-        </div>
-      </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

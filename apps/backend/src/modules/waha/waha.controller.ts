@@ -1950,6 +1950,10 @@ export class WahaController implements OnApplicationBootstrap {
                 typeof (this.hrisAssistant as any).recordIncomingMessageIfWhitelisted ===
                   'function';
 
+              this.logger.log(
+                `[WahaController] Inbound Asisten HRD session=${sessionName} tenant=${sessionTenantId} sender=${sender} msgType=${incomingMsgType} debounce=${canDebounce}`,
+              );
+
               if (!canDebounce) {
                 const res = mediaPayload
                   ? await this.hrisAssistant.handleMessage(
@@ -1964,6 +1968,9 @@ export class WahaController implements OnApplicationBootstrap {
                       sender,
                       text,
                     );
+                this.logger.log(
+                  `[WahaController] Hasil Asisten HRD (direct) session=${sessionName} sender=${sender} handled=${res.handled} blocked=${Boolean(res.blockedByWhitelist)} tools=[${res.toolsUsed?.join(',') || '-'}]`,
+                );
                 if (res.handled && res.reply) {
                   await this.wahaService
                     .sendText(sessionName, sender, res.reply)
@@ -1981,7 +1988,11 @@ export class WahaController implements OnApplicationBootstrap {
                   text,
                   mediaPayload,
                 );
-                if (rec.allowed) {
+                if (!rec.allowed) {
+                  this.logger.log(
+                    `[WahaController] Pesan Asisten HRD diabaikan sebelum debounce session=${sessionName} tenant=${sessionTenantId} sender=${sender} (non-whitelist/kosong)`,
+                  );
+                } else {
                   const bufKey = `${sessionName}:${sender}`;
                   const existingBuf = this.assistantDebounceMap.get(bufKey);
                   const chunkText = (text || '').trim();
@@ -1992,12 +2003,16 @@ export class WahaController implements OnApplicationBootstrap {
                   }
                   const texts = existingBuf ? existingBuf.texts : chunkText ? [chunkText] : [];
                   const latestMedia = existingBuf?.media || mediaPayload;
+                  this.logger.log(
+                    `[WahaController] Debounce 15s Asisten HRD session=${sessionName} sender=${sender} chunks=${texts.length}`,
+                  );
 
                   const timer = setTimeout(async () => {
                     const entry = this.assistantDebounceMap.get(bufKey);
                     this.assistantDebounceMap.delete(bufKey);
                     const combinedText = (entry?.texts || texts).join('\n').trim();
                     const finalMedia = entry?.media || latestMedia;
+                    const startedAt = Date.now();
 
                     try {
                       this.hrisAssistant?.emitTyping?.(sessionTenantId, sender, true);
@@ -2013,6 +2028,9 @@ export class WahaController implements OnApplicationBootstrap {
                         finalMedia,
                         { skipUserPersist: true },
                       );
+                      this.logger.log(
+                        `[WahaController] Hasil Asisten HRD session=${sessionName} sender=${sender} handled=${res.handled} blocked=${Boolean(res.blockedByWhitelist)} tools=[${res.toolsUsed?.join(',') || '-'}] (${Date.now() - startedAt}ms)`,
+                      );
 
                       if (res.handled && res.reply) {
                         const typingDelayMs = 3000 + Math.floor(Math.random() * 1000);
@@ -2022,6 +2040,11 @@ export class WahaController implements OnApplicationBootstrap {
                           .catch(() => {});
                         await this.wahaService
                           .sendText(sessionName, sender, res.reply)
+                          .then(() =>
+                            this.logger.log(
+                              `[WahaController] Balasan Asisten HRD terkirim session=${sessionName} sender=${sender} replyLen=${res.reply!.length}`,
+                            ),
+                          )
                           .catch((err) =>
                             this.logger.warn(
                               `[WahaController] Gagal kirim balasan Asisten HRD ke WAHA: ${err?.message || err}`,
