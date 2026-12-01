@@ -247,7 +247,15 @@ describe('AuthService.login (Console adalah satu-satunya sumber kredensial, auto
 
     expect(result.user.tenantId).toBe('tenant-auto');
     expect(mockPrisma.tenant.create).toHaveBeenCalledWith(
-      expect.objectContaining({ data: { name: 'PT Baru', consoleCustomerId: 'cust-baru' } }),
+      expect.objectContaining({
+        data: expect.objectContaining({
+          name: 'PT Baru',
+          consoleCustomerId: 'cust-baru',
+          metadata: {
+            enabledMenus: expect.not.arrayContaining(['availability', 'bus_layout']),
+          },
+        }),
+      }),
     );
     expect(axios.post).toHaveBeenCalledWith(
       'http://console.local/api/integration/v1/sso/link-tenant',

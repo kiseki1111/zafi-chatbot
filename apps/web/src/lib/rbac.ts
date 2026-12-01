@@ -77,31 +77,33 @@ export function menuForRole(
     (m) => !SUPERADMIN_KEYS.includes(m.key) || m.key === "settings"
   );
 
-  // Jika enabledMenus belum di-load (undefined), tampilkan menu tenant bawaan
-  if (enabledMenus === undefined) {
-    return tenantCandidateMenus;
+  // ponytail: Siteplan & Denah Kursi Bus hanya tampil bila diaktifkan eksplisit di enabledMenus
+  const optionalModuleKeys: ViewKey[] = ["availability", "bus_layout"];
+  const defaultTenantMenus = tenantCandidateMenus.filter(
+    (m) => !optionalModuleKeys.includes(m.key),
+  );
+
+  // Jika enabledMenus belum di-load (undefined) atau kosong, tampilkan menu dasar (tanpa modul opsional)
+  if (!Array.isArray(enabledMenus) || enabledMenus.length === 0) {
+    return defaultTenantMenus;
   }
 
   // Jika sudah di-load dari server (array terisi):
   // ponytail: Pertahankan menu dasar operasional + menu yang aktif di tenant
-  if (Array.isArray(enabledMenus) && enabledMenus.length > 0) {
-    const alwaysIncluded: ViewKey[] = [
-      "overview",
-      "chatbot",
-      "crm",
-      "followup",
-      "assistant_chat",
-      "wa_whitelist",
-      "integrations",
-      "knowledge",
-      "settings",
-    ];
-    return tenantCandidateMenus.filter(
-      (m) => alwaysIncluded.includes(m.key) || enabledMenus.includes(m.key),
-    );
-  }
-
-  return tenantCandidateMenus;
+  const alwaysIncluded: ViewKey[] = [
+    "overview",
+    "chatbot",
+    "crm",
+    "followup",
+    "assistant_chat",
+    "wa_whitelist",
+    "integrations",
+    "knowledge",
+    "settings",
+  ];
+  return tenantCandidateMenus.filter(
+    (m) => alwaysIncluded.includes(m.key) || enabledMenus.includes(m.key),
+  );
 }
 
 export function canAccess(role: Role, view: ViewKey, enabledMenus?: string[], userContext?: { email?: string; name?: string; tenantId?: string | null }): boolean {

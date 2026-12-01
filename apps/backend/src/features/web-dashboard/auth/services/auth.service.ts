@@ -9,6 +9,7 @@ import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../../../core/prisma/prisma.service';
 import { isPaidNonTrialPlan } from '../../tenant/tenant.service';
+import { defaultEnabledMenus } from '../../tenant/tenant-menus';
 import { LoginDto } from '../dto/login.dto';
 import { RegisterDto } from '../dto/register.dto';
 import * as bcrypt from 'bcrypt';
@@ -263,7 +264,11 @@ export class AuthService {
     const created = !tenant;
     if (!tenant) {
       tenant = await this.prisma.tenant.create({
-        data: { name: customerName || 'Toko Baru', consoleCustomerId: customerId },
+        data: {
+          name: customerName || 'Toko Baru',
+          consoleCustomerId: customerId,
+          metadata: { enabledMenus: defaultEnabledMenus() },
+        },
       });
     }
     if (!tenant?.id) {

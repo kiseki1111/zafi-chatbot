@@ -444,5 +444,39 @@ describe('TenantService', () => {
       expect(resOn.tenant.isOnboarded).toBe(true);
       expect(resOn.isGlobalOnboardingDisabled).toBe(true);
     });
+
+    it('getDashboardOverview mengisi fallback enabledMenus default tanpa availability & bus_layout jika metadata.enabledMenus kosong', async () => {
+      mockPrisma.tenant.findUnique.mockResolvedValue({
+        id: 't-sso',
+        name: 'CV Alam',
+        category: 'general',
+        isOnboarded: false,
+        metadata: {},
+        whatsappInstances: [],
+      });
+      mockPrisma.product.count.mockResolvedValue(0);
+      mockPrisma.user.count.mockResolvedValue(1);
+      mockPrisma.whatsappInstance.count.mockResolvedValue(0);
+      mockPrisma.whatsappInstance.findMany.mockResolvedValue([]);
+      mockPrisma.conversation.count.mockResolvedValue(0);
+      mockPrisma.conversation.findMany.mockResolvedValue([]);
+      mockPrisma.message.count.mockResolvedValue(0);
+      mockPrisma.salesRecord.findMany.mockResolvedValue([]);
+      mockPrisma.contact.count.mockResolvedValue(0);
+      mockPrisma.platformConfig.findUnique.mockResolvedValue(null);
+
+      const res = await service.getDashboardOverview('t-sso');
+      expect(res.tenant.metadata.enabledMenus).toEqual([
+        'overview',
+        'chatbot',
+        'products',
+        'knowledge',
+        'crm',
+        'followup',
+        'settings',
+      ]);
+      expect(res.tenant.metadata.enabledMenus).not.toContain('availability');
+      expect(res.tenant.metadata.enabledMenus).not.toContain('bus_layout');
+    });
   });
 });

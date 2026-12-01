@@ -199,7 +199,13 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
       expect(res.user.hasSubscription).toBe(true);
       expect(res.user.tenantId).toBe('tenant-new-id');
       expect(mockPrisma.tenant.create).toHaveBeenCalledWith({
-        data: { name: 'Toko Baru', consoleCustomerId: 'cust-new' },
+        data: expect.objectContaining({
+          name: 'Toko Baru',
+          consoleCustomerId: 'cust-new',
+          metadata: {
+            enabledMenus: expect.not.arrayContaining(['availability', 'bus_layout']),
+          },
+        }),
       });
       expect(axios.post).toHaveBeenNthCalledWith(
         2,
@@ -1087,7 +1093,13 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
 
       await service.login({ email: 'nn@test.com', passwordPlain: 'pw' }, '127.0.0.1', 'ua');
       expect(mockPrisma.tenant.create).toHaveBeenCalledWith({
-        data: { name: 'Toko Baru', consoleCustomerId: 'cust-noname' },
+        data: expect.objectContaining({
+          name: 'Toko Baru',
+          consoleCustomerId: 'cust-noname',
+          metadata: {
+            enabledMenus: expect.not.arrayContaining(['availability', 'bus_layout']),
+          },
+        }),
       });
     });
 

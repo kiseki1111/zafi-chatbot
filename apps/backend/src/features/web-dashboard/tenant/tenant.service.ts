@@ -7,6 +7,7 @@ import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../../core/prisma/prisma.service';
 import { OnboardingDto } from './dto/onboarding.dto';
 import { DataAgentService } from '../../knowledge-ingest/data-agent.service';
+import { defaultEnabledMenus } from './tenant-menus';
 
 export interface PlanTierConfig {
   key: string;
@@ -1135,6 +1136,10 @@ export class TenantService {
     );
 
     const tenantMeta = (tenant.metadata as Record<string, any>) || {};
+    const resolvedEnabledMenus =
+      Array.isArray(tenantMeta.enabledMenus) && tenantMeta.enabledMenus.length > 0
+        ? tenantMeta.enabledMenus
+        : defaultEnabledMenus(tenant.category);
 
     const setupChecklist = {
       hasWhatsappConnected: connectedWaCount > 0,
@@ -1147,6 +1152,10 @@ export class TenantService {
     return {
       tenant: {
         ...tenant,
+        metadata: {
+          ...tenantMeta,
+          enabledMenus: resolvedEnabledMenus,
+        },
         // Jika superadmin menonaktifkan onboarding global, anggap tenant sudah onboarded
         isOnboarded: isGlobalOnboardingDisabled ? true : Boolean(tenant.isOnboarded),
       },
@@ -1733,27 +1742,8 @@ Berikan jawaban yang natural seperti CS manusia sungguhan. Jangan menggunakan ba
     });
     const currentMeta = (currentTenant?.metadata as Record<string, any>) || {};
 
-    // ponytail: menu dasar yang wajib selalu didapatkan tenant apapun kategorinya:
-    // WAJIB menyertakan 'products' (Katalog Produk), chatbot, knowledge, crm, followup, overview, settings
-    const baseMenus = [
-      'overview',
-      'chatbot',
-      'products', // Selalu aktif untuk semua bidang!
-      'knowledge',
-      'crm',
-      'followup',
-      'settings',
-    ];
-
-    const categoryExtra =
-      dto.category === 'properti'
-        ? ['availability']
-        : dto.category === 'transport'
-          ? ['bus_layout']
-          : [];
-
     const mergedEnabledMenus = Array.from(
-      new Set([...(currentMeta.enabledMenus || []), ...baseMenus, ...categoryExtra]),
+      new Set([...(currentMeta.enabledMenus || []), ...defaultEnabledMenus(dto.category)]),
     );
 
     const updatedMetadata = {
@@ -1872,27 +1862,10 @@ Berikan jawaban yang natural seperti CS manusia sungguhan. Jangan menggunakan ba
       Date.now() + trialDays * 24 * 60 * 60 * 1000,
     ).toISOString();
 
-    // ponytail: menu default wajib klien baru: bot whatsapp, products, knowledge, crm, followup
-    const defaultMandatoryMenus = [
-      'overview',
-      'chatbot',
-      'products',
-      'knowledge',
-      'crm',
-      'followup',
-      'settings',
-    ];
-    const categoryExtras =
-      data.category === 'properti'
-        ? ['availability']
-        : data.category === 'transport'
-        ? ['bus_layout']
-        : [];
-
     const enabledMenus =
       Array.isArray(data.enabledMenus) && data.enabledMenus.length > 0
-        ? Array.from(new Set([...defaultMandatoryMenus, ...data.enabledMenus]))
-        : [...defaultMandatoryMenus, ...categoryExtras];
+        ? Array.from(new Set([...defaultEnabledMenus(), ...data.enabledMenus]))
+        : defaultEnabledMenus(data.category);
 
     // ponytail: atomic transaction untuk pembuatan tenant & user awal tanpa orphaned data
     const [tenant, user] = await this.prisma.$transaction(async (tx) => {

@@ -43,8 +43,8 @@ export function Sidebar() {
         const userMenus = tenant?.metadata?.userMenus?.[user.id];
         if (Array.isArray(userMenus) && userMenus.length > 0) {
           setEnabledMenus(userMenus);
-        } else if (Array.isArray(tenantMenus)) {
-          setEnabledMenus(tenantMenus);
+        } else {
+          setEnabledMenus(Array.isArray(tenantMenus) ? tenantMenus : []);
         }
       })
       .catch(() => null);
