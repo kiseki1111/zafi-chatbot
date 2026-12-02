@@ -616,7 +616,8 @@ ${cleanDesc ? `Keterangan: ${cleanDesc}` : ''}`.trim();
     if (!item) {
       throw new NotFoundException('Knowledge not found');
     }
-    return this.splitContentWithAi(item.content, item.title, id);
+    const title = (item.metadata as any)?.title || 'Untitled';
+    return this.splitContentWithAi(item.content, title, id);
   }
 
   /**
