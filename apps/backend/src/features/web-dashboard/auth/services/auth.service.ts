@@ -8,7 +8,7 @@ import {
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../../../core/prisma/prisma.service';
-import { isPaidNonTrialPlan } from '../../tenant/tenant.service';
+import { isTrialExpired } from '../../tenant/tenant.service';
 import { defaultEnabledMenus } from '../../tenant/tenant-menus';
 import { LoginDto } from '../dto/login.dto';
 import { RegisterDto } from '../dto/register.dto';
@@ -173,16 +173,10 @@ export class AuthService {
     });
 
     // ponytail: validasi kedaluwarsa akun trial 14 hari (paket berbayar/developer bebas dari blokir trial)
-    if (user.role !== 'superadmin' && user.tenant) {
-      const meta = (user.tenant.metadata as any) || {};
-      if (!isPaidNonTrialPlan(meta) && meta.isTrial && meta.trialExpiresAt) {
-        const isExpired = new Date(meta.trialExpiresAt).getTime() < Date.now();
-        if (isExpired) {
-          throw new ForbiddenException(
-            'Masa trial 14 hari akun Anda telah berakhir. Silakan hubungi tim kami untuk memperpanjang atau upgrade ke paket berbayar.',
-          );
-        }
-      }
+    if (user.role !== 'superadmin' && user.tenant && isTrialExpired(user.tenant.metadata)) {
+      throw new ForbiddenException(
+        'Masa trial 14 hari akun Anda telah berakhir. Silakan hubungi tim kami untuk memperpanjang atau upgrade ke paket berbayar.',
+      );
     }
 
     return this.issueSession(user, ipAddress, userAgent, 'POST /auth/login', isEntitled);
@@ -220,13 +214,10 @@ export class AuthService {
     const matches = await bcrypt.compare(passwordPlain, localUser.password);
     if (!matches) return null;
 
-    if (localUser.role !== 'superadmin' && localUser.tenant) {
-      const meta = (localUser.tenant.metadata as any) || {};
-      if (!isPaidNonTrialPlan(meta) && meta.isTrial && meta.trialExpiresAt && new Date(meta.trialExpiresAt).getTime() < Date.now()) {
-        throw new ForbiddenException(
-          'Masa trial 14 hari akun Anda telah berakhir. Silakan hubungi tim kami untuk memperpanjang atau upgrade ke paket berbayar.',
-        );
-      }
+    if (localUser.role !== 'superadmin' && localUser.tenant && isTrialExpired(localUser.tenant.metadata)) {
+      throw new ForbiddenException(
+        'Masa trial 14 hari akun Anda telah berakhir. Silakan hubungi tim kami untuk memperpanjang atau upgrade ke paket berbayar.',
+      );
     }
 
     return this.issueSession(localUser, ipAddress, userAgent, 'POST /auth/login', true);

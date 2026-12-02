@@ -391,6 +391,21 @@ export function isPaidNonTrialPlan(metadata: any): boolean {
   return PAID_NON_TRIAL_PLANS.has(raw);
 }
 
+/**
+ * Trial 14 hari tenant sudah berakhir dan belum upgrade ke paket berbayar (satu sumber dipakai
+ * AuthService.login + tryLocalPasswordFallback, dan HrisAssistantService.handleMessage -- dulu
+ * tiga kopi logika yang sama tersebar, gampang drift kalau salah satu diubah tanpa yang lain).
+ */
+export function isTrialExpired(metadata: any, now: Date = new Date()): boolean {
+  const meta = metadata || {};
+  return (
+    !isPaidNonTrialPlan(meta) &&
+    Boolean(meta.isTrial) &&
+    Boolean(meta.trialExpiresAt) &&
+    new Date(meta.trialExpiresAt).getTime() < now.getTime()
+  );
+}
+
 // ponytail: helper ringkas kapasitas limit tier tenant tanpa abstraksi berlebih
 export function resolveTenantCapacity(metadata: any) {
   const raw = metadata?.plan ? String(metadata.plan).toLowerCase() : null;

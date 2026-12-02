@@ -1,8 +1,36 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { TenantService } from './tenant.service';
+import { TenantService, isTrialExpired } from './tenant.service';
 import { PrismaService } from '../../../core/prisma/prisma.service';
 import { DataAgentService } from '../../knowledge-ingest/data-agent.service';
 import { NotFoundException, BadRequestException } from '@nestjs/common';
+
+describe('isTrialExpired (satu sumber dipakai AuthService & HrisAssistantService)', () => {
+  it('bukan trial sama sekali: tidak dianggap kedaluwarsa', () => {
+    expect(isTrialExpired({})).toBe(false);
+  });
+
+  it('trial dan tanggalnya sudah lewat: kedaluwarsa', () => {
+    expect(
+      isTrialExpired({ isTrial: true, trialExpiresAt: new Date(Date.now() - 1000).toISOString() }),
+    ).toBe(true);
+  });
+
+  it('trial tapi belum lewat: belum kedaluwarsa', () => {
+    expect(
+      isTrialExpired({ isTrial: true, trialExpiresAt: new Date(Date.now() + 1000).toISOString() }),
+    ).toBe(false);
+  });
+
+  it('paket berbayar (bukan trial) tidak pernah dianggap kedaluwarsa walau trialExpiresAt lama', () => {
+    expect(
+      isTrialExpired({
+        plan: 'pro',
+        isTrial: true,
+        trialExpiresAt: new Date(Date.now() - 1000).toISOString(),
+      }),
+    ).toBe(false);
+  });
+});
 
 describe('TenantService', () => {
   let service: TenantService;

@@ -4,7 +4,7 @@ import { Observable, Subject, merge, timer } from 'rxjs';
 import { filter, map } from 'rxjs/operators';
 import { OPENAI_CLIENT, OPENAI_MODEL } from '../../core/openai/openai.module';
 import { PrismaService } from '../../core/prisma/prisma.service';
-import { isPaidNonTrialPlan } from '../web-dashboard/tenant/tenant.service';
+import { isTrialExpired } from '../web-dashboard/tenant/tenant.service';
 import { HrisService } from './hris.service';
 import { HR_MANAGER_PATTERN, normalizeAssistantPhone } from './hris-whitelist.service';
 
@@ -329,13 +329,7 @@ export class HrisAssistantService {
       const tenant = await this.prisma.tenant
         .findUnique({ where: { id: tenantId } })
         .catch(() => null);
-      const meta = (tenant?.metadata as any) || {};
-      if (
-        !isPaidNonTrialPlan(meta) &&
-        meta.isTrial &&
-        meta.trialExpiresAt &&
-        new Date(meta.trialExpiresAt).getTime() < Date.now()
-      ) {
+      if (isTrialExpired(tenant?.metadata)) {
         return {
           handled: true,
           reply:
