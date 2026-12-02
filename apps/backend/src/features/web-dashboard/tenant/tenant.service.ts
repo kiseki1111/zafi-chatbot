@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../../core/prisma/prisma.service';
@@ -565,14 +566,21 @@ export class TenantService {
         ? `Rp ${planPrice.toLocaleString('id-ID')}/bln`
         : 'Belum Berlangganan';
 
-    const instanceNames = tenant.whatsappInstances
+    // ponytail: isolasi sesi asisten-* dari kuota & statistik CS
+    const rawInstanceNames = tenant.whatsappInstances
       ? tenant.whatsappInstances.map((i: any) => i.instanceName)
       : (
           await this.prisma.whatsappInstance.findMany({
-            where: { tenantId },
+            where: {
+              tenantId,
+              instanceName: { not: { startsWith: 'asisten-' } },
+            },
             select: { instanceName: true },
           })
         ).map((i) => i.instanceName);
+    const instanceNames = rawInstanceNames.filter(
+      (name: string) => !name.startsWith('asisten-'),
+    );
 
     let mauUsed = 0;
     let aiResponsesUsed = 0;
@@ -876,10 +884,13 @@ export class TenantService {
     const maxRatio = Math.max(mauRatio, aiRatio);
 
     const ownerPhone = tenant.ownerChatId || tenant.phone;
+    const csInstances = tenant.whatsappInstances.filter(
+      (i) => !i.instanceName.startsWith('asisten-'),
+    );
     const activeInstance =
-      tenant.whatsappInstances.find(
+      csInstances.find(
         (i) => i.status === 'WORKING' || i.status === 'CONNECTED',
-      )?.instanceName || tenant.whatsappInstances[0]?.instanceName;
+      )?.instanceName || csInstances[0]?.instanceName;
 
     // Peringatan 80%
     if (maxRatio >= 0.8 && meta.notified80Month !== currentMonth) {
@@ -963,40 +974,11 @@ export class TenantService {
     let tenantId = directTenant?.id;
 
     if (!tenant) {
-      // Mock fallback for frontend testing
       if (userId.includes('@')) {
         const owner = await this.prisma.user.findUnique({
-          where: { email: userId },
+          where: { email: userId.trim().toLowerCase() },
         });
         if (owner) userId = owner.id;
-      } else if (userId === 'demo' || userId.startsWith('u-')) {
-        // Jika format u-{tenantId}, coba ambil tenantId-nya
-        const potentialTenantId = userId.startsWith('u-')
-          ? userId.replace('u-', '')
-          : null;
-        if (potentialTenantId) {
-          const matchedTenant = await this.prisma.tenant.findUnique({
-            where: { id: potentialTenantId },
-          });
-          if (matchedTenant) {
-            tenant = matchedTenant;
-            tenantId = matchedTenant.id;
-          }
-        }
-
-        if (!tenant) {
-          const firstOwner = await this.prisma.user.findFirst({
-            where: {
-              role: { in: ['manager', 'owner', 'ADMIN', 'administrator'] },
-              tenantId: { not: null },
-            },
-            include: { tenant: true },
-          });
-          if (firstOwner && firstOwner.tenant) {
-            tenant = firstOwner.tenant;
-            tenantId = firstOwner.tenantId || undefined;
-          }
-        }
       }
 
       if (!tenant) {
@@ -1049,18 +1031,16 @@ export class TenantService {
       0,
     );
 
-    // Chat metrics — query through instanceName since Message/Conversation don't have tenantId
+    // Chat metrics — query through CS instanceName (kecualikan sesi asisten-*)
     const instances = await this.prisma.whatsappInstance.findMany({
-      where: { tenantId },
+      where: { tenantId, instanceName: { not: { startsWith: 'asisten-' } } },
       select: { instanceName: true },
     });
     const instanceNames = instances.map((i) => i.instanceName);
-    const instanceFilter =
-      instanceNames.length > 0
-        ? { conversation: { instanceName: { in: instanceNames } } }
-        : {};
-    const instanceFilterConv =
-      instanceNames.length > 0 ? { instanceName: { in: instanceNames } } : {};
+    const instanceFilter = {
+      conversation: { instanceName: { in: instanceNames } },
+    };
+    const instanceFilterConv = { instanceName: { in: instanceNames } };
 
     const totalMessages = await this.prisma.message.count({
       where: instanceFilter,
@@ -1122,7 +1102,11 @@ export class TenantService {
     // ponytail: hitung status checklist setup lanjutan secara otomatis dari data nyata
     const [connectedWaCount, globalOnboardingConfig] = await Promise.all([
       this.prisma.whatsappInstance.count({
-        where: { tenantId, status: 'WORKING' },
+        where: {
+          tenantId,
+          status: 'WORKING',
+          instanceName: { not: { startsWith: 'asisten-' } },
+        },
       }),
       this.prisma.platformConfig.findUnique({
         where: { key: 'disable_global_onboarding' },
@@ -1346,36 +1330,43 @@ Berikan jawaban yang natural seperti CS manusia sungguhan. Jangan menggunakan ba
     return prompt;
   }
 
-  async getAgentReport(userId: string) {
-    if (userId.includes('@')) {
+  // ponytail: terima userId atau tenantId langsung (dari TenantController.resolveTenantUserId)
+  // tanpa fallback lintas-tenant 'demo'/'u-' ke pemilik pertama
+  private async resolveTenantId(idOrUserId: string): Promise<string> {
+    if (idOrUserId.includes('@')) {
       const owner = await this.prisma.user.findUnique({
-        where: { email: userId },
+        where: { email: idOrUserId.trim().toLowerCase() },
+        select: { tenantId: true },
       });
-      if (userId) userId = owner?.id || userId;
-    } else if (userId === 'demo' || userId.startsWith('u-')) {
-      const firstOwner = await this.prisma.user.findFirst({
-        where: { role: 'owner' },
-      });
-      if (firstOwner) userId = firstOwner.id;
+      if (owner?.tenantId) return owner.tenantId;
     }
+    const directTenant = await this.prisma.tenant.findUnique({
+      where: { id: idOrUserId },
+      select: { id: true },
+    });
+    if (directTenant) return directTenant.id;
 
-    const user = await this.prisma.user.findUnique({ where: { id: userId } });
-    if (!user || !user.tenantId)
-      throw new NotFoundException('Tenant not found');
-    const tenantId = user.tenantId;
+    const user = await this.prisma.user.findUnique({
+      where: { id: idOrUserId },
+      select: { tenantId: true },
+    });
+    if (!user?.tenantId) throw new NotFoundException('Tenant not found');
+    return user.tenantId;
+  }
 
-    // KPI — real data, query through instanceName
+  async getAgentReport(userId: string) {
+    const tenantId = await this.resolveTenantId(userId);
+
+    // KPI — real data, query through CS instanceName (kecualikan sesi asisten-*)
     const instances = await this.prisma.whatsappInstance.findMany({
-      where: { tenantId },
+      where: { tenantId, instanceName: { not: { startsWith: 'asisten-' } } },
       select: { instanceName: true },
     });
     const instanceNames = instances.map((i) => i.instanceName);
-    const instanceFilter =
-      instanceNames.length > 0
-        ? { conversation: { instanceName: { in: instanceNames } } }
-        : {};
-    const instanceFilterConv =
-      instanceNames.length > 0 ? { instanceName: { in: instanceNames } } : {};
+    const instanceFilter = {
+      conversation: { instanceName: { in: instanceNames } },
+    };
+    const instanceFilterConv = { instanceName: { in: instanceNames } };
 
     const pesanMasuk = await this.prisma.message.count({
       where: { ...instanceFilter, senderType: { not: 'bot' } },
@@ -1389,6 +1380,18 @@ Berikan jawaban yang natural seperti CS manusia sungguhan. Jangan menggunakan ba
     const pelangganBaru = await this.prisma.contact.count({
       where: {
         createdAt: { gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) },
+        OR: [
+          { tenantId },
+          ...(instanceNames.length > 0
+            ? [
+                {
+                  conversations: {
+                    some: { instanceName: { in: instanceNames } },
+                  },
+                },
+              ]
+            : []),
+        ],
       },
     });
 
@@ -1592,50 +1595,26 @@ Berikan jawaban yang natural seperti CS manusia sungguhan. Jangan menggunakan ba
   }
 
   async getTenantKnowledge(userId: string) {
-    if (userId.includes('@')) {
-      const owner = await this.prisma.user.findUnique({
-        where: { email: userId },
-      });
-      if (owner) userId = owner.id;
-    } else if (userId === 'demo' || userId.startsWith('u-')) {
-      const firstOwner = await this.prisma.user.findFirst({
-        where: { role: 'owner' },
-      });
-      if (firstOwner) userId = firstOwner.id;
-    }
-    const user = await this.prisma.user.findUnique({ where: { id: userId } });
-    if (!user?.tenantId) throw new NotFoundException('Tenant not found');
+    const tenantId = await this.resolveTenantId(userId);
     return this.prisma.knowledgeBase.findMany({
-      where: { tenantId: user.tenantId },
+      where: { tenantId },
       orderBy: { createdAt: 'desc' },
     });
   }
 
   async addTenantKnowledge(userId: string, content: string) {
-    if (userId.includes('@')) {
-      const owner = await this.prisma.user.findUnique({
-        where: { email: userId },
-      });
-      if (owner) userId = owner.id;
-    } else if (userId === 'demo' || userId.startsWith('u-')) {
-      const firstOwner = await this.prisma.user.findFirst({
-        where: { role: 'owner' },
-      });
-      if (firstOwner) userId = firstOwner.id;
-    }
-    const user = await this.prisma.user.findUnique({ where: { id: userId } });
-    if (!user?.tenantId) throw new NotFoundException('Tenant not found');
+    const tenantId = await this.resolveTenantId(userId);
 
     const kb = await this.prisma.knowledgeBase.create({
       data: {
-        tenantId: user.tenantId,
+        tenantId,
         content: content,
         metadata: { source: 'MANUAL_INPUT' },
       },
     });
 
     // Trigger sync ke vector db agar agent langsung mengingat fakta baru ini
-    await this.dataAgentService.syncKnowledgeBase(user.tenantId);
+    await this.dataAgentService.syncKnowledgeBase(tenantId);
 
     return kb;
   }
@@ -1645,22 +1624,10 @@ Berikan jawaban yang natural seperti CS manusia sungguhan. Jangan menggunakan ba
     knowledgeId: string,
     content: string,
   ) {
-    if (userId.includes('@')) {
-      const owner = await this.prisma.user.findUnique({
-        where: { email: userId },
-      });
-      if (owner) userId = owner.id;
-    } else if (userId === 'demo' || userId.startsWith('u-')) {
-      const firstOwner = await this.prisma.user.findFirst({
-        where: { role: 'owner' },
-      });
-      if (firstOwner) userId = firstOwner.id;
-    }
-    const user = await this.prisma.user.findUnique({ where: { id: userId } });
-    if (!user?.tenantId) throw new NotFoundException('Tenant not found');
+    const tenantId = await this.resolveTenantId(userId);
 
     const kb = await this.prisma.knowledgeBase.findFirst({
-      where: { id: knowledgeId, tenantId: user.tenantId },
+      where: { id: knowledgeId, tenantId },
     });
     if (!kb) throw new NotFoundException('Knowledge not found');
 
@@ -1669,76 +1636,38 @@ Berikan jawaban yang natural seperti CS manusia sungguhan. Jangan menggunakan ba
       data: { content },
     });
 
-    await this.dataAgentService.syncKnowledgeBase(user.tenantId);
+    await this.dataAgentService.syncKnowledgeBase(tenantId);
     return updated;
   }
 
   async deleteTenantKnowledge(userId: string, knowledgeId: string) {
-    if (userId.includes('@')) {
-      const owner = await this.prisma.user.findUnique({
-        where: { email: userId },
-      });
-      if (owner) userId = owner.id;
-    } else if (userId === 'demo' || userId.startsWith('u-')) {
-      const firstOwner = await this.prisma.user.findFirst({
-        where: { role: 'owner' },
-      });
-      if (firstOwner) userId = firstOwner.id;
-    }
-    const user = await this.prisma.user.findUnique({ where: { id: userId } });
-    if (!user?.tenantId) throw new NotFoundException('Tenant not found');
+    const tenantId = await this.resolveTenantId(userId);
 
     const kb = await this.prisma.knowledgeBase.findFirst({
-      where: { id: knowledgeId, tenantId: user.tenantId },
+      where: { id: knowledgeId, tenantId },
     });
     if (!kb) throw new NotFoundException('Knowledge not found');
 
     await this.prisma.knowledgeBase.delete({ where: { id: knowledgeId } });
 
-    await this.dataAgentService.syncKnowledgeBase(user.tenantId);
+    await this.dataAgentService.syncKnowledgeBase(tenantId);
     return { success: true };
   }
 
   async getTenantSales(userId: string) {
-    if (userId.includes('@')) {
-      const owner = await this.prisma.user.findUnique({
-        where: { email: userId },
-      });
-      if (owner) userId = owner.id;
-    } else if (userId === 'demo' || userId.startsWith('u-')) {
-      const firstOwner = await this.prisma.user.findFirst({
-        where: { role: 'owner' },
-      });
-      if (firstOwner) userId = firstOwner.id;
-    }
-    const user = await this.prisma.user.findUnique({ where: { id: userId } });
-    if (!user?.tenantId) throw new NotFoundException('Tenant not found');
+    const tenantId = await this.resolveTenantId(userId);
     return this.prisma.salesRecord.findMany({
-      where: { tenantId: user.tenantId },
+      where: { tenantId },
       orderBy: { soldAt: 'desc' },
       include: { product: true },
     });
   }
 
   async completeOnboarding(userId: string, dto: OnboardingDto) {
-    if (userId.includes('@')) {
-      const owner = await this.prisma.user.findUnique({
-        where: { email: userId },
-      });
-      if (owner) userId = owner.id;
-    } else if (userId === 'demo' || userId.startsWith('u-')) {
-      const firstOwner = await this.prisma.user.findFirst({
-        where: { role: 'owner' },
-      });
-      if (firstOwner) userId = firstOwner.id;
-    }
-
-    const user = await this.prisma.user.findUnique({ where: { id: userId } });
-    if (!user || !user.tenantId)
-      throw new NotFoundException('Tenant not found');
+    const tenantId = await this.resolveTenantId(userId);
 
     const currentTenant = await this.prisma.tenant.findUnique({
-      where: { id: user.tenantId },
+      where: { id: tenantId },
     });
     const currentMeta = (currentTenant?.metadata as Record<string, any>) || {};
 
@@ -1753,7 +1682,7 @@ Berikan jawaban yang natural seperti CS manusia sungguhan. Jangan menggunakan ba
     };
 
     const tenant = await this.prisma.tenant.update({
-      where: { id: user.tenantId },
+      where: { id: tenantId },
       data: {
         name: dto.storeName || currentTenant?.name,
         category: dto.category || currentTenant?.category || 'general',
@@ -1768,7 +1697,7 @@ Berikan jawaban yang natural seperti CS manusia sungguhan. Jangan menggunakan ba
     });
 
     // Trigger sync ke vector db agar agen mengetahui info toko yang baru disubmit
-    await this.dataAgentService.syncKnowledgeBase(user.tenantId);
+    await this.dataAgentService.syncKnowledgeBase(tenantId);
 
     return tenant;
   }
@@ -2032,7 +1961,7 @@ Berikan jawaban yang natural seperti CS manusia sungguhan. Jangan menggunakan ba
     const newUser = await this.prisma.user.create({
       data: {
         name: data.name,
-        email: data.email,
+        email: data.email.trim().toLowerCase(),
         password: hashedPassword,
         role: requestedRole,
         tenantId: tenant.id,
@@ -2122,6 +2051,11 @@ Berikan jawaban yang natural seperti CS manusia sungguhan. Jangan menggunakan ba
     });
     if (!tenant) throw new NotFoundException('Tenant not found');
 
+    // HrisAssistantMessage tidak berelasi FK cascade di skema, bersihkan manual agar tidak orphan
+    await (this.prisma as any).hrisAssistantMessage
+      ?.deleteMany?.({ where: { tenantId } })
+      .catch(() => null);
+
     return this.prisma.tenant.delete({
       where: { id: tenantId },
     });
@@ -2139,6 +2073,7 @@ Berikan jawaban yang natural seperti CS manusia sungguhan. Jangan menggunakan ba
       isActive?: boolean;
       allowedMenus?: string[];
     },
+    callerIsSuperadmin: boolean = false,
   ) {
     const user = await this.prisma.user.findFirst({
       where: { id: userId, tenantId },
@@ -2150,7 +2085,7 @@ Berikan jawaban yang natural seperti CS manusia sungguhan. Jangan menggunakan ba
     const ALLOWED_TENANT_ROLES = ['manager', 'administrator', 'operator', 'marketing'];
     const updateData: any = {};
     if (data.name) updateData.name = data.name;
-    if (data.email) updateData.email = data.email;
+    if (data.email) updateData.email = data.email.trim().toLowerCase();
     if (data.role) {
       const requestedRole = data.role.toLowerCase();
       if (!ALLOWED_TENANT_ROLES.includes(requestedRole)) {
@@ -2162,7 +2097,11 @@ Berikan jawaban yang natural seperti CS manusia sungguhan. Jangan menggunakan ba
     }
     if (typeof data.isActive === 'boolean') updateData.isActive = data.isActive;
     if (data.password && data.password.trim()) {
-      const bcrypt = await import('bcrypt');
+      if (user.password === '' && !callerIsSuperadmin) {
+        throw new ForbiddenException(
+          'Akun SSO Console tidak dapat diubah passwordnya secara lokal.',
+        );
+      }
       updateData.password = await bcrypt.hash(data.password.trim(), 10);
     }
 

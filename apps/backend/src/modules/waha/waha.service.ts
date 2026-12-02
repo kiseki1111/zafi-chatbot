@@ -1354,12 +1354,23 @@ export class WahaService implements OnApplicationBootstrap {
     pathPart: string,
   ): Promise<{ data: Buffer; mimetype: string } | null> {
     try {
-      const cleanPath = pathPart.replace(/^\/+/, '');
-      // SECURITY: prevent path traversal — hanya izinkan path yang aman
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(pathPart);
+      } catch {
+        this.logger.warn(`Blocked invalid encoded media path: ${pathPart}`);
+        return null;
+      }
+      const cleanPath = decoded.replace(/^\/+/, '');
+      // SECURITY: prevent path traversal & query/fragment injection setelah URL decode
       if (
+        !cleanPath ||
         cleanPath.includes('..') ||
         cleanPath.startsWith('/') ||
-        cleanPath.includes('\\')
+        cleanPath.includes('\\') ||
+        cleanPath.includes('?') ||
+        cleanPath.includes('#') ||
+        cleanPath.includes('\0')
       ) {
         this.logger.warn(`Blocked suspicious media path: ${pathPart}`);
         return null;
@@ -1401,20 +1412,26 @@ export class WahaService implements OnApplicationBootstrap {
    * agar gambar/video/audio dapat langsung ditampilkan dan diputar di dashboard monitoring.
    * Mengembalikan URL lokal (/uploads/...) atau null jika gagal.
    */
-  private isInternalOrPrivateUrl(url: string): boolean {
+  public isInternalOrPrivateUrl(url: string): boolean {
     try {
       const parsed = new URL(url);
-      const host = parsed.hostname;
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return true;
+      }
+      const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
       return (
         host === 'localhost' ||
         host === '127.0.0.1' ||
+        /^127\./.test(host) ||
         host === '0.0.0.0' ||
         host === '::1' ||
         host === '169.254.169.254' || // AWS/GCP metadata
+        /^169\.254\./.test(host) ||
         /^10\./.test(host) ||
         /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
         /^192\.168\./.test(host) ||
-        host.endsWith('.internal')
+        host.endsWith('.internal') ||
+        host.endsWith('.local')
       );
     } catch {
       return true; // invalid URL = treat as internal
@@ -1524,7 +1541,33 @@ export class WahaService implements OnApplicationBootstrap {
   ): string | null {
     try {
       // ponytail: normalisasi oga & opus ke ogg agar kompatibel penuh pemutar HTML5 web browser
-      const cleanExt = ext === 'oga' || ext === 'opus' ? 'ogg' : ext;
+      const rawExt = (ext || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+      const normalizedExt =
+        rawExt === 'oga' || rawExt === 'opus' ? 'ogg' : rawExt;
+      // SECURITY: izinkan hanya ekstensi media/dokumen aman agar tidak ada HTML/SVG/JS stored XSS
+      const SAFE_EXTS = new Set([
+        'jpg',
+        'jpeg',
+        'png',
+        'webp',
+        'gif',
+        'mp4',
+        'mov',
+        'webm',
+        'ogg',
+        'mp3',
+        'wav',
+        'm4a',
+        'aac',
+        'pdf',
+        'doc',
+        'docx',
+        'xls',
+        'xlsx',
+        'csv',
+        'txt',
+      ]);
+      const cleanExt = SAFE_EXTS.has(normalizedExt) ? normalizedExt : 'bin';
       const uploadsPath = path.join(process.cwd(), 'uploads', 'incoming');
       if (!fs.existsSync(uploadsPath)) {
         fs.mkdirSync(uploadsPath, { recursive: true });

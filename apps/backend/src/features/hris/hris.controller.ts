@@ -5,7 +5,7 @@ import { PrismaService } from '../../core/prisma/prisma.service';
 import { WahaService } from '../../modules/waha/waha.service';
 import { HrisService } from './hris.service';
 import { HrisAssistantService } from './hris-assistant.service';
-import { HrisWhitelistService } from './hris-whitelist.service';
+import { HrisWhitelistService, normalizeAssistantPhone } from './hris-whitelist.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 
 /** Staf tenant (dikelola lewat halaman HRIS di dashboard chatbot) yang boleh memakai integrasi ini. */
@@ -27,11 +27,22 @@ export class HrisController {
 
   private requireStaff(req: any): string | null {
     const user = req?.user;
+    if (user?.hasSubscription === false) {
+      throw new ForbiddenException(
+        'Langganan aktif diperlukan untuk mengakses fitur Asisten HRIS.',
+      );
+    }
     const roles: string[] = user?.roles ?? (user?.role ? [user.role] : []);
     const isStaff = roles.some((r) => HRIS_STAFF_ROLES.includes(r?.toLowerCase()));
     if (!isStaff) {
       throw new ForbiddenException(
         'Akses ditolak: integrasi HRIS hanya untuk manager/administrator perusahaan ini.',
+      );
+    }
+    const isSuper = roles.some((r) => r?.toLowerCase() === 'superadmin');
+    if (!isSuper && !user?.tenantId) {
+      throw new ForbiddenException(
+        'Akses ditolak: Akun Anda belum terhubung ke perusahaan/tenant manapun.',
       );
     }
     return user?.tenantId ?? null;
@@ -144,10 +155,27 @@ export class HrisController {
     if (!this.hrisAssistant) {
       return { handled: false, reply: 'Layanan Asisten HRD tidak tersedia.' };
     }
+    const phone = normalizeAssistantPhone(body?.phone || '');
+    const text = String(body?.text || '').trim();
+    if (!tenantId || !phone || !text) {
+      throw new BadRequestException('Tenant, nomor tujuan, dan teks pesan wajib diisi.');
+    }
+    await (this.prisma as any)?.auditLog
+      ?.create?.({
+        data: {
+          userId: req?.user?.sub || null,
+          action: 'ASSISTANT_ADMIN_CHAT',
+          module: 'HRIS_ASSISTANT',
+          endpoint: 'POST /api/v1/hris/assistant/chat',
+          status: 'SUCCESS',
+          details: { tenantId, targetPhone: phone },
+        },
+      })
+      ?.catch?.(() => {});
     return this.hrisAssistant.handleMessage(
       tenantId,
-      body?.phone || '',
-      body?.text || '',
+      phone,
+      text,
       'dashboard',
     );
   }
@@ -164,7 +192,25 @@ export class HrisController {
     if (!tenantId || !rawPhone || !text) {
       throw new BadRequestException('Nomor tujuan dan teks pesan wajib diisi.');
     }
-    const cleanPhone = rawPhone.replace(/\D/g, '').replace(/^0/, '62');
+    const cleanPhone = normalizeAssistantPhone(rawPhone);
+    if (!cleanPhone || cleanPhone.length < 9 || cleanPhone.length > 20) {
+      throw new BadRequestException('Format nomor tujuan tidak valid (9-20 digit).');
+    }
+    if (this.prisma?.hrisAssistantContact) {
+      const candidates = [
+        cleanPhone,
+        cleanPhone.startsWith('62') ? '0' + cleanPhone.slice(2) : cleanPhone,
+      ];
+      const whitelisted = await this.prisma.hrisAssistantContact.findFirst({
+        where: { tenantId, phone: { in: candidates }, enabled: true },
+        select: { id: true },
+      });
+      if (!whitelisted) {
+        throw new ForbiddenException(
+          'Nomor tujuan belum terdaftar atau dinonaktifkan di whitelist Asisten.',
+        );
+      }
+    }
     const session = this.prisma
       ? await this.prisma.whatsappInstance.findFirst({
           where: {

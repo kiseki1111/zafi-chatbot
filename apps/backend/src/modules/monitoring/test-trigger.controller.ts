@@ -1,10 +1,18 @@
-import { Controller, Post, Query, Logger } from '@nestjs/common';
+import {
+  Controller,
+  Post,
+  Query,
+  Logger,
+  UseGuards,
+  Req,
+  ForbiddenException,
+} from '@nestjs/common';
 import { AlertService } from './alert.service';
-import { Public } from '../../common/decorators/public.decorator';
+import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 
 /**
  * Test Trigger Controller untuk Manual Alert Testing
- * Hanya untuk development - gunakan untuk verify Telegram notifications
+ * Hanya untuk superadmin terautentikasi - gunakan untuk verify Telegram notifications
  *
  * Endpoints:
  * POST /api/v1/monitoring/test-trigger/hard-fail
@@ -12,24 +20,40 @@ import { Public } from '../../common/decorators/public.decorator';
  * POST /api/v1/monitoring/test-trigger/llm-health
  * POST /api/v1/monitoring/test-trigger/memory
  */
+@UseGuards(JwtAuthGuard)
 @Controller('api/v1/monitoring/test-trigger')
 export class TestTriggerController {
   private readonly logger = new Logger(TestTriggerController.name);
 
   constructor(private readonly alertService: AlertService) {}
 
+  // ponytail: batasi endpoint debug Telegram agar tidak bisa dipicu publik/tanpa hak superadmin
+  private ensureSuperadmin(req: any) {
+    const roles: string[] = Array.isArray(req?.user?.roles)
+      ? req.user.roles
+      : [];
+    const role = req?.user?.role;
+    const isSuper =
+      roles.some((r) => r?.toLowerCase() === 'superadmin') ||
+      role?.toLowerCase() === 'superadmin';
+    if (!isSuper) {
+      throw new ForbiddenException('Hanya superadmin yang dapat mengakses endpoint ini.');
+    }
+  }
+
   /**
    * POST /api/v1/monitoring/test-trigger/hard-fail
    * Trigger HARD-FAIL alert
    */
-  @Public()
   @Post('hard-fail')
   async triggerHardFailAlert(
+    @Req() req: any,
     @Query('customerId') customerId: string = '6281234567890@c.us',
     @Query('sessionName') sessionName: string = 'test-session-hardFail',
     @Query('retryCount') retryCount: number = 100,
     @Query('elapsedSeconds') elapsedSeconds: number = 1800,
   ) {
+    this.ensureSuperadmin(req);
     this.logger.log('🧪 Triggering HARD-FAIL alert...');
 
     await this.alertService.alertHardFailMessage(
@@ -52,14 +76,15 @@ export class TestTriggerController {
    * POST /api/v1/monitoring/test-trigger/error-rate
    * Trigger ERROR RATE alert
    */
-  @Public()
   @Post('error-rate')
   async triggerErrorRateAlert(
+    @Req() req: any,
     @Query('errorRate') errorRate: number = 8.5,
     @Query('threshold') threshold: number = 5,
     @Query('failedCount') failedCount: number = 17,
     @Query('totalCount') totalCount: number = 200,
   ) {
+    this.ensureSuperadmin(req);
     this.logger.log('🧪 Triggering ERROR RATE alert...');
 
     await this.alertService.alertHighErrorRate(
@@ -83,9 +108,9 @@ export class TestTriggerController {
    * POST /api/v1/monitoring/test-trigger/llm-health
    * Trigger LLM HEALTH alert
    */
-  @Public()
   @Post('llm-health')
   async triggerLLMHealthAlert(
+    @Req() req: any,
     @Query('failureType')
     failureType: 'JSON_PARSE' | 'TIMEOUT' | 'SERVICE_DOWN' | 'RATE_LIMIT' =
       'JSON_PARSE',
@@ -93,6 +118,7 @@ export class TestTriggerController {
     @Query('lastError')
     lastError: string = 'Expected property name at position 1',
   ) {
+    this.ensureSuperadmin(req);
     this.logger.log(`🧪 Triggering LLM HEALTH alert (${failureType})...`);
 
     await this.alertService.alertLLMHealthIssue(
@@ -114,15 +140,16 @@ export class TestTriggerController {
    * POST /api/v1/monitoring/test-trigger/memory
    * Trigger MEMORY alert
    */
-  @Public()
   @Post('memory')
   async triggerMemoryAlert(
+    @Req() req: any,
     @Query('usagePercent') usagePercent: number = 92,
     @Query('threshold') threshold: number = 80,
     @Query('trend') trend: 'SPIKE' | 'TRENDING_UP' | 'STABLE_HIGH' = 'SPIKE',
     @Query('heapUsedMB') heapUsedMB: number = 1410,
     @Query('heapMaxMB') heapMaxMB: number = 1536,
   ) {
+    this.ensureSuperadmin(req);
     this.logger.log(`🧪 Triggering MEMORY alert (${trend})...`);
 
     await this.alertService.alertMemoryIssue(
@@ -147,9 +174,9 @@ export class TestTriggerController {
    * POST /api/v1/monitoring/test-trigger/all
    * Trigger semua alert types untuk comprehensive test
    */
-  @Public()
   @Post('all')
-  async triggerAllAlerts() {
+  async triggerAllAlerts(@Req() req: any) {
+    this.ensureSuperadmin(req);
     this.logger.log('🧪 Triggering ALL alert types...');
 
     const results: string[] = [];

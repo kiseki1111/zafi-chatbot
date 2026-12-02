@@ -304,6 +304,9 @@ describe('HrisAssistantService (Per-Tenant AI Asisten HRD - Opsi B)', () => {
         findFirst: jest.Mock;
         update: jest.Mock;
       };
+      tenant: {
+        findUnique: jest.Mock;
+      };
     };
 
     beforeEach(async () => {
@@ -311,6 +314,9 @@ describe('HrisAssistantService (Per-Tenant AI Asisten HRD - Opsi B)', () => {
         hrisAssistantContact: {
           findFirst: jest.fn(),
           update: jest.fn().mockResolvedValue({}),
+        },
+        tenant: {
+          findUnique: jest.fn().mockResolvedValue(null),
         },
       };
       const module: TestingModule = await Test.createTestingModule({
@@ -323,6 +329,27 @@ describe('HrisAssistantService (Per-Tenant AI Asisten HRD - Opsi B)', () => {
         ],
       }).compile();
       wlService = module.get<HrisAssistantService>(HrisAssistantService);
+    });
+
+    it('menolak pesan WA (tanpa JwtAuthGuard) saat trial tenant sudah habis & bukan paket berbayar', async () => {
+      mockPrisma.tenant.findUnique.mockResolvedValueOnce({
+        metadata: { isTrial: true, trialExpiresAt: new Date(Date.now() - 86400000).toISOString() },
+      });
+
+      const res = await wlService.handleMessage('tenant-a', '628999000@c.us', 'cek cuti');
+      expect(res.handled).toBe(true);
+      expect(res.reply).toContain('trial');
+      expect(mockPrisma.hrisAssistantContact.findFirst).not.toHaveBeenCalled();
+    });
+
+    it('tetap melayani tenant trial yang belum habis', async () => {
+      mockPrisma.tenant.findUnique.mockResolvedValueOnce({
+        metadata: { isTrial: true, trialExpiresAt: new Date(Date.now() + 86400000).toISOString() },
+      });
+      mockPrisma.hrisAssistantContact.findFirst.mockResolvedValueOnce(null);
+
+      const res = await wlService.handleMessage('tenant-a', '628999000@c.us', 'cek cuti');
+      expect(res.blockedByWhitelist).toBe(true); // lolos cek trial, lanjut ke whitelist seperti biasa
     });
 
     it('memblokir nomor yang tidak terdaftar di whitelist tanpa memanggil HRIS/OpenAI', async () => {

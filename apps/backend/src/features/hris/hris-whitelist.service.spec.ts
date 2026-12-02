@@ -12,6 +12,7 @@ describe('HrisWhitelistService', () => {
       findFirst: jest.Mock;
       upsert: jest.Mock;
       update: jest.Mock;
+      updateMany: jest.Mock;
       delete: jest.Mock;
     };
   };
@@ -26,6 +27,7 @@ describe('HrisWhitelistService', () => {
         findFirst: jest.fn(),
         upsert: jest.fn(),
         update: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
         delete: jest.fn(),
       },
     };
@@ -160,6 +162,33 @@ describe('HrisWhitelistService', () => {
     expect(res.items).toHaveLength(1);
     const upsertCall = mockPrisma.hrisAssistantContact.upsert.mock.calls[0][0];
     expect(upsertCall.update).not.toHaveProperty('enabled');
+    expect(mockPrisma.hrisAssistantContact.updateMany).toHaveBeenCalledWith({
+      where: { tenantId: 'tenant-a', enabled: true, phone: { notIn: ['6281649433281'] } },
+      data: { enabled: false },
+    });
+  });
+
+  it('syncFromHris() menonaktifkan nomor karyawan yang sudah tidak ada di daftar aktif HRIS (resign)', async () => {
+    mockHrisService.getEmployeesList.mockResolvedValueOnce({
+      success: true,
+      data: [{ nik: '1', name: 'Alam', phone: '081649433281', department: 'HR', position: 'Manager' }],
+    });
+    mockPrisma.hrisAssistantContact.upsert.mockResolvedValue({});
+    mockPrisma.hrisAssistantContact.findMany.mockResolvedValueOnce([]);
+
+    await service.syncFromHris('tenant-a');
+    expect(mockPrisma.hrisAssistantContact.updateMany).toHaveBeenCalledWith({
+      where: { tenantId: 'tenant-a', enabled: true, phone: { notIn: ['6281649433281'] } },
+      data: { enabled: false },
+    });
+  });
+
+  it('syncFromHris() TIDAK menonaktifkan siapa pun kalau HRIS balas daftar kosong (jaga-jaga glitch upstream)', async () => {
+    mockHrisService.getEmployeesList.mockResolvedValueOnce({ success: true, data: [] });
+    mockPrisma.hrisAssistantContact.findMany.mockResolvedValueOnce([]);
+
+    await service.syncFromHris('tenant-a');
+    expect(mockPrisma.hrisAssistantContact.updateMany).not.toHaveBeenCalled();
   });
 
   it('toggle() dan remove() menolak akses lintas tenant (NotFoundException)', async () => {

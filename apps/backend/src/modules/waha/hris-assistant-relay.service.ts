@@ -40,13 +40,25 @@ export class HrisAssistantRelayService {
     }
     const consoleApiUrl =
       this.configService.get<string>('CONSOLE_API_URL') || 'http://localhost:17342';
-    const phone = chatId.replace(/@c\.us$/, '');
+    if (chatId.includes('@lid')) {
+      this.logger.warn(`[HrisAssistantRelay] Mengabaikan @lid tanpa nomor telepon: ${chatId}`);
+      return;
+    }
+    const digits = chatId.split('@')[0].split(':')[0].replace(/\D/g, '');
+    const phone = digits.startsWith('0062')
+      ? digits.slice(2)
+      : digits.startsWith('0')
+        ? `62${digits.slice(1)}`
+        : digits.startsWith('8')
+          ? `62${digits}`
+          : digits;
+    if (!phone) return;
 
     try {
       const res = await axios.post<ConsoleAssistantReply>(
         `${consoleApiUrl}/api/integration/v1/assistant/messages`,
         { phone, text },
-        { timeout: 30000, headers: { Authorization: `Bearer ${channelKey}` } },
+        { timeout: 60000, headers: { Authorization: `Bearer ${channelKey}` } },
       );
       if (!res.data?.handled || !res.data.reply) {
         this.logger.log(

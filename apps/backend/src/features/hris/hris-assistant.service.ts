@@ -4,7 +4,9 @@ import { Observable, Subject, merge, timer } from 'rxjs';
 import { filter, map } from 'rxjs/operators';
 import { OPENAI_CLIENT, OPENAI_MODEL } from '../../core/openai/openai.module';
 import { PrismaService } from '../../core/prisma/prisma.service';
+import { isPaidNonTrialPlan } from '../web-dashboard/tenant/tenant.service';
 import { HrisService } from './hris.service';
+import { HR_MANAGER_PATTERN, normalizeAssistantPhone } from './hris-whitelist.service';
 
 export interface HrisAssistantToolCall {
   name: string;
@@ -66,9 +68,8 @@ interface MemoryEntry {
 
 const MEMORY_TTL_MS = 30 * 60 * 1000;
 const MEMORY_MAX_MESSAGES = 6;
+const MEMORY_MAX_ENTRIES = 500;
 const MAX_TOOL_ROUNDS = 4;
-
-const HR_MANAGER_PATTERN = /\b(hr|hrd|human\s*resource|manager|manajer|direktur|admin|administrator|owner|executive)\b/i;
 
 /**
  * Asisten HRD per-tenant (Arsitektur Opsi B: AI di Chatbot, HRIS hanya menyediakan endpoint).
@@ -207,6 +208,43 @@ export class HrisAssistantService {
     });
   }
 
+  // ponytail: satu helper untuk mengecek whitelist agar tidak duplikat di 3 metode
+  private async findWhitelistedContact(
+    tenantId: string,
+    rawPhone: string,
+  ): Promise<{ id: string; phone: string; name: string; nik: string | null; enabled: boolean } | null> {
+    if (!this.prisma?.hrisAssistantContact) return null;
+    const phone = this.normalizePhone(rawPhone);
+    const canonical = this.canonicalPhone(rawPhone);
+    if (!canonical) return null;
+    const candidates = Array.from(
+      new Set(
+        [
+          phone,
+          canonical,
+          canonical.startsWith('62') ? '0' + canonical.slice(2) : '',
+        ].filter(Boolean),
+      ),
+    );
+    return this.prisma.hrisAssistantContact.findFirst({
+      where: { tenantId, phone: { in: candidates } },
+      select: { id: true, phone: true, name: true, nik: true, enabled: true },
+    });
+  }
+
+  /** Cek cepat whitelist sebelum download media / enqueue WAHA. */
+  async isSenderWhitelisted(
+    tenantId: string | null,
+    chatIdOrPhone: string,
+  ): Promise<boolean> {
+    if (!tenantId || /@lid$/i.test(String(chatIdOrPhone || '').trim())) {
+      return false;
+    }
+    if (!this.prisma?.hrisAssistantContact) return true;
+    const contact = await this.findWhitelistedContact(tenantId, chatIdOrPhone);
+    return Boolean(contact?.enabled);
+  }
+
   /** Simpan & pancarkan pesan masuk WhatsApp langsung saat diterima (sebelum debounce 15 detik). */
   async recordIncomingMessageIfWhitelisted(
     tenantId: string,
@@ -214,6 +252,9 @@ export class HrisAssistantService {
     rawText: string,
     media?: { messageType?: string; mediaUrl?: string | null },
   ): Promise<{ allowed: boolean; id?: string }> {
+    if (/@lid$/i.test(String(chatIdOrPhone || '').trim())) {
+      return { allowed: false };
+    }
     const phone = this.normalizePhone(chatIdOrPhone);
     if (!tenantId || !phone) return { allowed: false };
 
@@ -229,18 +270,7 @@ export class HrisAssistantService {
     if (!text) return { allowed: false };
 
     if (this.prisma?.hrisAssistantContact) {
-      const canonical = this.canonicalPhone(phone);
-      const candidates = Array.from(
-        new Set(
-          [phone, canonical, canonical.startsWith('62') ? '0' + canonical.slice(2) : ''].filter(
-            Boolean,
-          ),
-        ),
-      );
-      const contact = await this.prisma.hrisAssistantContact.findFirst({
-        where: { tenantId, phone: { in: candidates } },
-        select: { id: true, enabled: true },
-      });
+      const contact = await this.findWhitelistedContact(tenantId, chatIdOrPhone);
       if (!contact || !contact.enabled) {
         return { allowed: false };
       }
@@ -260,16 +290,15 @@ export class HrisAssistantService {
 
   /** Normalisasi chatId WhatsApp menjadi nomor telepon bersih. */
   normalizePhone(chatIdOrPhone: string): string {
-    return (chatIdOrPhone || '').replace(/@(c\.us|s\.whatsapp\.net|lid)$/i, '').trim();
+    return (chatIdOrPhone || '')
+      .replace(/@(c\.us|s\.whatsapp\.net|lid)$/i, '')
+      .split(':')[0]
+      .trim();
   }
 
   /** Normalisasi nomor menjadi format kanonik 62xxx untuk pencocokan whitelist. */
   canonicalPhone(chatIdOrPhone: string): string {
-    let clean = this.normalizePhone(chatIdOrPhone).replace(/\D/g, '');
-    if (clean.startsWith('0')) {
-      clean = '62' + clean.slice(1);
-    }
-    return clean;
+    return normalizeAssistantPhone(chatIdOrPhone);
   }
 
   async handleMessage(
@@ -293,53 +322,66 @@ export class HrisAssistantService {
       return { handled: false };
     }
 
+    // ponytail: webhook WA tidak lewat JwtAuthGuard (yang biasanya menolak hasSubscription:false),
+    // jadi tenant trial yang sudah habis tetap bisa pakai Asisten HRD gratis lewat WhatsApp selamanya
+    // kalau tidak dicek di sini juga. Sama persis pengecekan trial di auth.service.ts login().
+    if (this.prisma?.tenant) {
+      const tenant = await this.prisma.tenant
+        .findUnique({ where: { id: tenantId } })
+        .catch(() => null);
+      const meta = (tenant?.metadata as any) || {};
+      if (
+        !isPaidNonTrialPlan(meta) &&
+        meta.isTrial &&
+        meta.trialExpiresAt &&
+        new Date(meta.trialExpiresAt).getTime() < Date.now()
+      ) {
+        return {
+          handled: true,
+          reply:
+            'Masa trial 14 hari perusahaan Anda telah berakhir. Hubungi tim ZAF untuk memperpanjang atau upgrade ke paket berbayar.',
+        };
+      }
+    }
+
+    if (/@lid$/i.test(String(chatIdOrPhone || '').trim())) {
+      return { handled: false };
+    }
     const phone = this.normalizePhone(chatIdOrPhone);
+    const canonical = this.canonicalPhone(chatIdOrPhone) || phone;
     if (!phone) {
       return { handled: false };
     }
     const startedAt = Date.now();
     this.logger.log(
-      `[HrisAssistant] Masuk pesan tenant=${tenantId} phone=${this.canonicalPhone(phone) || phone} source=${source} len=${text.length} hasMedia=${Boolean(media?.mediaUrl)}`,
+      `[HrisAssistant] Masuk pesan tenant=${tenantId} phone=${canonical} source=${source} len=${text.length} hasMedia=${Boolean(media?.mediaUrl)}`,
     );
 
     // 0. Penegakan Whitelist Nomor WA (per-tenant)
     let whitelistedContact: { id: string; phone: string; name: string; nik: string | null; enabled: boolean } | null =
       null;
     if (this.prisma?.hrisAssistantContact) {
-      const canonical = this.canonicalPhone(phone);
-      const candidates = Array.from(
-        new Set(
-          [
-            phone,
-            canonical,
-            canonical.startsWith('62') ? '0' + canonical.slice(2) : '',
-          ].filter(Boolean),
-        ),
-      );
-      whitelistedContact = await this.prisma.hrisAssistantContact.findFirst({
-        where: { tenantId, phone: { in: candidates } },
-        select: { id: true, phone: true, name: true, nik: true, enabled: true },
-      });
+      whitelistedContact = await this.findWhitelistedContact(tenantId, chatIdOrPhone);
 
       if (!whitelistedContact) {
         this.logger.log(
-          `[HrisAssistant] Nomor ${canonical || phone} tidak terdaftar di whitelist tenant ${tenantId}, diabaikan.`,
+          `[HrisAssistant] Nomor ${canonical} tidak terdaftar di whitelist tenant ${tenantId}, diabaikan.`,
         );
         return {
           handled: false,
           blockedByWhitelist: true,
-          reason: `Nomor +${canonical || phone} belum terdaftar di Whitelist Nomor WA.`,
+          reason: `Nomor +${canonical} belum terdaftar di Whitelist Nomor WA.`,
         };
       }
 
       if (!whitelistedContact.enabled) {
         this.logger.log(
-          `[HrisAssistant] Nomor ${canonical || phone} dinonaktifkan di whitelist tenant ${tenantId}, diblokir.`,
+          `[HrisAssistant] Nomor ${canonical} dinonaktifkan di whitelist tenant ${tenantId}, diblokir.`,
         );
         return {
           handled: false,
           blockedByWhitelist: true,
-          reason: `Akses Asisten untuk nomor +${canonical || phone} (${whitelistedContact.name}) sedang dinonaktifkan di whitelist.`,
+          reason: `Akses Asisten untuk nomor +${canonical} (${whitelistedContact.name}) sedang dinonaktifkan di whitelist.`,
         };
       }
 
@@ -350,7 +392,7 @@ export class HrisAssistantService {
 
     // 1. Verifikasi nomor pengirim ke HRIS milik tenant ini (resolusi SSO per-tenant)
     const lookupStart = Date.now();
-    let lookup = await this.hrisService.lookupKaryawan(tenantId, phone);
+    let lookup = await this.hrisService.lookupKaryawan(tenantId, canonical);
     if ((!lookup?.success || !lookup?.data) && whitelistedContact?.nik) {
       const msg = String(lookup?.message || '');
       if (!lookup?.unreachable && !msg.toLowerCase().includes('belum dikonfigurasi')) {
@@ -394,15 +436,25 @@ export class HrisAssistantService {
       `[HrisAssistant] Identitas terverifikasi tenant=${tenantId} nik=${employee.nik} role=${employee.isHrOrManager ? 'HR/Mgr' : 'Staff'} dept="${employee.department || '-'}" (${lookupMs}ms)`,
     );
 
-    const memKey = `${tenantId}:${phone}`;
-    if (/^\/?(reset|mulai ulang)$/i.test(text)) {
+    const memKey = `${tenantId}:${canonical}`;
+    if (/^\/(reset|mulai ulang)$/i.test(text)) {
       this.memory.delete(memKey);
-      const canonical = this.canonicalPhone(phone) || phone;
       if (this.prisma?.hrisAssistantMessage) {
         await this.prisma.hrisAssistantMessage
           .deleteMany({ where: { tenantId, phone: canonical } })
           .catch(() => {});
       }
+      await (this.prisma as any)?.auditLog
+        ?.create?.({
+          data: {
+            action: 'ASSISTANT_CHAT_RESET',
+            module: 'HRIS_ASSISTANT',
+            endpoint: source,
+            status: 'SUCCESS',
+            details: { tenantId, phone: canonical, nik: employee.nik },
+          },
+        })
+        ?.catch?.(() => {});
       this.events$.next({
         type: 'reset',
         data: { tenantId, phone: canonical },
@@ -452,13 +504,16 @@ export class HrisAssistantService {
 
     try {
       for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-        const completion = await this.openai.chat.completions.create({
-          model: this.model || 'gpt-4o-mini',
-          messages,
-          tools,
-          tool_choice: 'auto',
-          temperature: 0.2,
-        });
+        const completion = await this.openai.chat.completions.create(
+          {
+            model: this.model || 'gpt-4o-mini',
+            messages,
+            tools,
+            tool_choice: 'auto',
+            temperature: 0.2,
+          },
+          { timeout: 25_000 },
+        );
 
         const choice = completion.choices?.[0]?.message;
         if (!choice) break;
@@ -667,14 +722,20 @@ export class HrisAssistantService {
         return this.hrisService.getPresensiSummary(tenantId, employee.nik);
       case 'cek_slip_gaji_saya':
         return this.hrisService.getSlipGaji(tenantId, employee.nik);
-      case 'presensi_harian':
+      case 'presensi_harian': {
         if (!employee.isHrOrManager) {
           return { success: false, message: 'Akses ditolak: hanya untuk HR/Manager.' };
         }
-        return this.hrisService.getDailyAttendance(
-          tenantId,
-          typeof args.tanggal === 'string' ? args.tanggal : undefined,
-        );
+        const rawTanggal =
+          typeof args.tanggal === 'string' ? args.tanggal.trim() : undefined;
+        if (rawTanggal && !/^\d{4}-\d{2}-\d{2}$/.test(rawTanggal)) {
+          return {
+            success: false,
+            message: 'Format tanggal tidak valid. Gunakan format YYYY-MM-DD.',
+          };
+        }
+        return this.hrisService.getDailyAttendance(tenantId, rawTanggal);
+      }
       case 'pengajuan_menunggu':
         if (!employee.isHrOrManager) {
           return { success: false, message: 'Akses ditolak: hanya untuk HR/Manager.' };
@@ -703,6 +764,16 @@ export class HrisAssistantService {
     key: string,
     messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[],
   ): void {
+    if (this.memory.size >= MEMORY_MAX_ENTRIES && !this.memory.has(key)) {
+      const now = Date.now();
+      for (const [k, entry] of this.memory) {
+        if (entry.expiresAt < now) this.memory.delete(k);
+      }
+      if (this.memory.size >= MEMORY_MAX_ENTRIES) {
+        const oldestKey = this.memory.keys().next().value;
+        if (oldestKey !== undefined) this.memory.delete(oldestKey);
+      }
+    }
     this.memory.set(key, {
       messages: messages.slice(-MEMORY_MAX_MESSAGES),
       expiresAt: Date.now() + MEMORY_TTL_MS,

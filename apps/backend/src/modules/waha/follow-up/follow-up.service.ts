@@ -89,6 +89,8 @@ export class FollowUpService {
   }
 
   async getInactiveContacts(instanceName?: string, tenantId?: string) {
+    // ponytail: sesi Personal Assistant (`asisten-*`) tidak boleh masuk antrean follow-up CRM
+    if (instanceName?.startsWith('asisten-')) return [];
     const config = await this.getConfig(tenantId);
     if (!config.isEnabled) {
       return [];
@@ -101,7 +103,9 @@ export class FollowUpService {
     const cutoffTime = new Date(Date.now() - inactivityMs);
 
     const where: any = {
-      ...(instanceName ? { instanceName } : {}),
+      ...(instanceName
+        ? { instanceName }
+        : { instanceName: { not: { startsWith: 'asisten-' } } }),
       lastMessageAt: { lt: cutoffTime },
       status: { not: 'CLOSED' },
       mode: { not: 'human' }, // ponytail: do not follow up conversations currently taken over by human admin
@@ -111,7 +115,10 @@ export class FollowUpService {
     };
 
     if (tenantId) {
-      where.whatsappInstance = { tenantId };
+      where.whatsappInstance = {
+        tenantId,
+        instanceName: { not: { startsWith: 'asisten-' } },
+      };
     }
 
     const conversations = await this.prisma.conversation.findMany({
@@ -489,15 +496,22 @@ Bahasa: Indonesia. Maksimal 2 emoji. Tanpa markdown.`;
     }
   }
 
-  async getStats(tenantId?: string) {
-    const where: any = {};
-    if (tenantId) {
-      const instances = await this.prisma.whatsappInstance.findMany({
-        where: { tenantId },
-        select: { instanceName: true },
-      });
-      where.instanceName = { in: instances.map((i) => i.instanceName) };
+  private async buildCsInstanceWhere(tenantId?: string): Promise<any> {
+    if (!tenantId) {
+      return { instanceName: { not: { startsWith: 'asisten-' } } };
     }
+    const instances = await this.prisma.whatsappInstance.findMany({
+      where: {
+        tenantId,
+        instanceName: { not: { startsWith: 'asisten-' } },
+      },
+      select: { instanceName: true },
+    });
+    return { instanceName: { in: instances.map((i) => i.instanceName) } };
+  }
+
+  async getStats(tenantId?: string) {
+    const where = await this.buildCsInstanceWhere(tenantId);
 
     const totalFollowUps = await this.prisma.followUp.count({ where });
     const inactiveContacts = await this.getInactiveContacts(
@@ -512,14 +526,7 @@ Bahasa: Indonesia. Maksimal 2 emoji. Tanpa markdown.`;
   }
 
   async getHistory(skip = 0, take = 50, tenantId?: string) {
-    const where: any = {};
-    if (tenantId) {
-      const instances = await this.prisma.whatsappInstance.findMany({
-        where: { tenantId },
-        select: { instanceName: true },
-      });
-      where.instanceName = { in: instances.map((i) => i.instanceName) };
-    }
+    const where = await this.buildCsInstanceWhere(tenantId);
 
     const [followUps, total] = await Promise.all([
       this.prisma.followUp.findMany({

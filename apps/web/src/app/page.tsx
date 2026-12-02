@@ -9,13 +9,30 @@ import { DashboardShell } from "@/components/dashboard/dashboard-shell";
 import { NoSubscriptionModal } from "@/components/auth/no-subscription-modal";
 
 export default function Home() {
-  const { user, isAuthenticated, authView } = useAuthStore();
+  const { user, isAuthenticated, authView, logout } = useAuthStore();
   const { theme } = useAppStore();
   const [mounted, setMounted] = useState(false);
 
   useEffect(() => {
     setMounted(true);
   }, []);
+
+  // ponytail: access_token JWT cuma hidup 15 menit tapi tidak ada apapun yang memanggil
+  // /api/v1/auth/refresh -- tanpa ini, SSE & semua API gagal 401 setelah 15 menit meski user
+  // masih aktif. Refresh token dibaca backend dari httpOnly cookie, jadi fetch ini tidak perlu body.
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const silentRefresh = async () => {
+      try {
+        const res = await fetch('/api/v1/auth/refresh', { method: 'POST' });
+        if (!res.ok) logout();
+      } catch {
+        // Jaringan putus sesaat bukan alasan logout -- coba lagi di interval berikutnya.
+      }
+    };
+    const interval = window.setInterval(silentRefresh, 10 * 60 * 1000);
+    return () => window.clearInterval(interval);
+  }, [isAuthenticated, logout]);
 
   useEffect(() => {
     const root = document.documentElement;

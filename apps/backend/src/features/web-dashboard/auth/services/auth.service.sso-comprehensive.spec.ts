@@ -33,6 +33,7 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
     refreshToken: {
       create: jest.fn(),
       findFirst: jest.fn(),
+      findMany: jest.fn(),
       delete: jest.fn(),
       deleteMany: jest.fn(),
     },
@@ -63,6 +64,8 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
     (axios.post as jest.Mock).mockReset();
     (mockConfigService.get as jest.Mock).mockImplementation(baseConfigGet);
     mockPrisma.refreshToken.create.mockResolvedValue({});
+    mockPrisma.refreshToken.deleteMany.mockResolvedValue({ count: 0 });
+    mockPrisma.refreshToken.findMany.mockResolvedValue([]);
     mockPrisma.auditLog.create.mockResolvedValue({});
 
     const module: TestingModule = await Test.createTestingModule({
@@ -1246,8 +1249,8 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
     it('H-05: Concurrent token refresh -> rotasi tunggal, pemanggilan kedua gagal 401', async () => {
       const tokenHash = await bcrypt.hash('rt-plain-1', 4);
       let deleted = false;
-      mockPrisma.refreshToken.findFirst.mockImplementation(async () =>
-        deleted ? null : { id: 'rt-1', userId: 'u1', tokenHash, expiresAt: new Date(Date.now() + 60000) },
+      mockPrisma.refreshToken.findMany.mockImplementation(async () =>
+        deleted ? [] : [{ id: 'rt-1', userId: 'u1', tokenHash, expiresAt: new Date(Date.now() + 60000) }],
       );
       mockPrisma.refreshToken.delete.mockImplementation(async () => {
         deleted = true;
@@ -1272,23 +1275,39 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
   // I. Token & Session Management
   // =========================================================================
   describe('I. Token & Session Management', () => {
-    it('I-02: Refresh token expired -> 401 & record dihapus dari DB', async () => {
-      const tokenHash = await bcrypt.hash('rt-expired', 4);
-      mockPrisma.refreshToken.findFirst.mockResolvedValueOnce({
-        id: 'rt-exp',
-        userId: 'u1',
-        tokenHash,
-        expiresAt: new Date(Date.now() - 1000),
-      });
-      mockPrisma.refreshToken.delete.mockResolvedValueOnce({});
+    it('I-02: Refresh token expired -> 401 & dibuang dari kandidat pencarian', async () => {
+      // Token kedaluwarsa dikeluarkan langsung di query (expiresAt: { gt: now }), bukan diambil
+      // lalu dicek manual -- jadi tidak akan pernah muncul sebagai kandidat yang dicocokkan bcrypt.
+      mockPrisma.refreshToken.findMany.mockResolvedValueOnce([]);
 
-      await expect(service.refreshTokens('u1', 'rt-expired')).rejects.toThrow('Sesi telah kedaluwarsa.');
-      expect(mockPrisma.refreshToken.delete).toHaveBeenCalledWith({ where: { id: 'rt-exp' } });
+      await expect(service.refreshTokens('u1', 'rt-expired')).rejects.toThrow('Sesi tidak valid.');
+      expect(mockPrisma.refreshToken.deleteMany).toHaveBeenCalledWith({
+        where: { userId: 'u1', expiresAt: { lt: expect.any(Date) } },
+      });
     });
 
     it('I-03: Refresh token tidak ada di DB / tidak cocok -> 401 "Sesi tidak valid."', async () => {
-      mockPrisma.refreshToken.findFirst.mockResolvedValueOnce(null);
+      mockPrisma.refreshToken.findMany.mockResolvedValueOnce([]);
       await expect(service.refreshTokens('u1', 'rt-missing')).rejects.toThrow('Sesi tidak valid.');
+    });
+
+    it('I-05: Multi-login -- refresh dari sesi/device lain (bukan baris terbaru) tetap diterima', async () => {
+      const tokenHashOld = await bcrypt.hash('rt-device-A', 4);
+      const tokenHashNew = await bcrypt.hash('rt-device-B', 4);
+      mockPrisma.refreshToken.findMany.mockResolvedValueOnce([
+        { id: 'rt-newest', userId: 'u1', tokenHash: tokenHashNew, expiresAt: new Date(Date.now() + 60000) },
+        { id: 'rt-older', userId: 'u1', tokenHash: tokenHashOld, expiresAt: new Date(Date.now() + 60000) },
+      ]);
+      mockPrisma.user.findUnique.mockResolvedValue({
+        id: 'u1',
+        email: 'u1@t1.com',
+        role: 'manager',
+        deletedAt: null,
+      });
+
+      const result = await service.refreshTokens('u1', 'rt-device-A');
+      expect(result.accessToken).toBeDefined();
+      expect(mockPrisma.refreshToken.delete).toHaveBeenCalledWith({ where: { id: 'rt-older' } });
     });
 
     it('I-04: Logout menghapus semua refresh token user', async () => {

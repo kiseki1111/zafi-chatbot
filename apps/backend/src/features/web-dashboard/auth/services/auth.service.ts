@@ -13,6 +13,7 @@ import { defaultEnabledMenus } from '../../tenant/tenant-menus';
 import { LoginDto } from '../dto/login.dto';
 import { RegisterDto } from '../dto/register.dto';
 import * as bcrypt from 'bcrypt';
+import * as crypto from 'crypto';
 import axios from 'axios';
 
 /** Bentuk respons POST /api/integration/v1/sso/verify di ZAF Console (source of truth). */
@@ -36,8 +37,9 @@ export class AuthService {
 
   //Fungsi Login Utama: Console adalah source of truth untuk semua kredensial
   async login(dto: LoginDto, ipAddress: string, userAgent: string) {
+    const email = (dto.email || '').trim().toLowerCase();
     const consoleResult = await this.verifyWithConsole(
-      dto.email,
+      email,
       dto.passwordPlain,
       ipAddress,
     );
@@ -50,7 +52,7 @@ export class AuthService {
       // akun lokal lama (sebelum SSO dibangun) masih punya hash password sendiri -- cocokkan ke situ
       // saja, tanpa membuat user baru atau mempercayai pihak luar apapun untuk identitas ini.
       const fallbackSession = await this.tryLocalPasswordFallback(
-        dto.email,
+        email,
         dto.passwordPlain,
         ipAddress,
         userAgent,
@@ -67,7 +69,7 @@ export class AuthService {
           userAgent,
           status: 'FAILED',
           details: {
-            emailAttempt: dto.email,
+            emailAttempt: email,
             reason: 'Kredensial tidak valid di ZAF Console maupun database lokal',
           },
         },
@@ -79,9 +81,18 @@ export class AuthService {
     // baru + lapor ke Console) -- supaya percobaan yang akhirnya ditolak tidak sempat mengubah state
     // Console/chatbot sama sekali.
     const existingUser = await this.prisma.user.findUnique({
-      where: { email: dto.email },
+      where: { email },
       include: { tenant: true },
     });
+
+    if (
+      existingUser &&
+      (existingUser.isActive === false || Boolean(existingUser.deletedAt))
+    ) {
+      throw new UnauthorizedException(
+        'Akun Anda sedang dinonaktifkan. Hubungi administrator.',
+      );
+    }
 
     let tenantId = consoleResult.chatbotTenantId;
     if (!tenantId) {
@@ -104,7 +115,7 @@ export class AuthService {
             userAgent,
             status: 'FAILED',
             details: {
-              emailAttempt: dto.email,
+              emailAttempt: email,
               reason: 'Email sudah dipakai user lokal di tenant lain; perlu tautan manual staf',
             },
           },
@@ -128,6 +139,20 @@ export class AuthService {
       );
     }
 
+    // Backfill consoleCustomerId jika tenant tertaut lewat chatbotTenantId tapi kolomnya masih kosong
+    if (
+      !tenant.consoleCustomerId &&
+      consoleResult.customerId &&
+      typeof this.prisma.tenant.update === 'function'
+    ) {
+      await this.prisma.tenant
+        .update({
+          where: { id: tenant.id },
+          data: { consoleCustomerId: consoleResult.customerId },
+        })
+        .catch(() => null);
+    }
+
     // Anti-hijack (jalur chatbotTenantId sudah tertaut): email ini tidak boleh dipakai user lokal
     // di tenant LAIN dari yang ditautkan Console -- jangan pernah dipindah diam-diam.
     if (existingUser && existingUser.tenantId !== tenantId) {
@@ -135,11 +160,11 @@ export class AuthService {
     }
 
     const user = await this.prisma.user.upsert({
-      where: { email: dto.email },
+      where: { email },
       update: { tenantId },
       create: {
-        email: dto.email,
-        name: dto.email.split('@')[0],
+        email,
+        name: email.split('@')[0],
         password: '', // ponytail: password tidak disimpan, verifikasi via Console saja
         role: 'manager',
         tenantId,
@@ -188,7 +213,9 @@ export class AuthService {
       this.logger.error(`[AuthService] Fallback lokal gagal query user: ${err?.message || err}`);
       return null;
     }
-    if (!localUser?.password) return null; // user SSO (password '') tidak punya hash untuk dicocokkan
+    if (!localUser?.password || localUser.isActive === false || localUser.deletedAt) {
+      return null; // user SSO (password '') atau akun nonaktif tidak valid
+    }
 
     const matches = await bcrypt.compare(passwordPlain, localUser.password);
     if (!matches) return null;
@@ -263,13 +290,23 @@ export class AuthService {
     });
     const created = !tenant;
     if (!tenant) {
-      tenant = await this.prisma.tenant.create({
-        data: {
-          name: customerName || 'Toko Baru',
-          consoleCustomerId: customerId,
-          metadata: { enabledMenus: defaultEnabledMenus() },
-        },
-      });
+      try {
+        tenant = await this.prisma.tenant.create({
+          data: {
+            name: customerName || 'Toko Baru',
+            consoleCustomerId: customerId,
+            metadata: { enabledMenus: defaultEnabledMenus() },
+          },
+        });
+      } catch (err: any) {
+        if (err?.code === 'P2002') {
+          tenant = await this.prisma.tenant.findUnique({
+            where: { consoleCustomerId: customerId },
+          });
+        } else {
+          throw err;
+        }
+      }
     }
     if (!tenant?.id) {
       throw new ForbiddenException(
@@ -329,7 +366,7 @@ export class AuthService {
     });
 
     const refreshTokenPlain = await this.jwtService.signAsync(
-      { jti: Date.now().toString(), sub: user.id },
+      { jti: crypto.randomUUID(), sub: user.id, hasSubscription },
       {
         secret: this.configService.get<string>('JWT_REFRESH_SECRET'),
         expiresIn: (this.configService.get<string>('JWT_REFRESH_EXPIRES') ||
@@ -376,8 +413,9 @@ export class AuthService {
 
   // Fungsi Pendaftaran (Dev)
   async register(dto: RegisterDto, ipAddress: string, userAgent: string) {
+    const email = (dto.email || '').trim().toLowerCase();
     const existingUser = await this.prisma.user.findUnique({
-      where: { email: dto.email },
+      where: { email },
     });
     if (existingUser) {
       throw new BadRequestException('Email sudah terdaftar.');
@@ -396,7 +434,7 @@ export class AuthService {
 
       const newUser = await tx.user.create({
         data: {
-          email: dto.email,
+          email,
           name: dto.name,
           password: hashedPassword,
           role: 'manager',
@@ -412,6 +450,8 @@ export class AuthService {
       sub: user.id,
       email: user.email,
       roles: userRolesArray,
+      tenantId: user.tenantId,
+      hasSubscription: true,
     };
 
     const accessToken = await this.jwtService.signAsync(jwtPayload, {
@@ -421,7 +461,7 @@ export class AuthService {
     });
 
     const refreshTokenPlain = await this.jwtService.signAsync(
-      { jti: Date.now().toString(), sub: user.id },
+      { jti: crypto.randomUUID(), sub: user.id, hasSubscription: true },
       {
         secret: this.configService.get<string>('JWT_REFRESH_SECRET'),
         expiresIn: (this.configService.get<string>('JWT_REFRESH_EXPIRES') ||
@@ -466,33 +506,63 @@ export class AuthService {
     };
   }
 
+  /** Verifikasi tanda tangan + masa berlaku JWT refresh token sebelum lookup DB. */
+  async verifyRefreshToken(
+    refreshTokenPlain: string,
+  ): Promise<{ sub: string; hasSubscription?: boolean }> {
+    try {
+      const payload = await this.jwtService.verifyAsync<any>(
+        refreshTokenPlain,
+        {
+          secret: this.configService.get<string>('JWT_REFRESH_SECRET'),
+        },
+      );
+      if (!payload?.sub) {
+        throw new UnauthorizedException('Refresh token tidak valid.');
+      }
+      return {
+        sub: String(payload.sub),
+        hasSubscription:
+          typeof payload.hasSubscription === 'boolean'
+            ? payload.hasSubscription
+            : undefined,
+      };
+    } catch {
+      throw new UnauthorizedException('Refresh token tidak valid.');
+    }
+  }
+
   //Fungsi Rotasi Token (Refresh Tokens)
-  async refreshTokens(userId: string, refreshTokenPlain: string) {
-    //Ambil hash token dari database
-    const refreshTokenRecord = await this.prisma.refreshToken.findFirst({
-      where: { userId },
+  async refreshTokens(
+    userId: string,
+    refreshTokenPlain: string,
+    hasSubscriptionOverride?: boolean,
+  ) {
+    // SECURITY: multi-login/multi-device berarti satu user bisa punya beberapa baris refresh token
+    // sekaligus (satu per sesi). findFirst(orderBy createdAt desc) dulu cuma mengambil baris TERBARU,
+    // jadi refresh dari sesi lain (device lain) selalu ditolak "Sesi tidak valid" walau tokennya sah.
+    // Buang juga baris yang sudah lewat masa berlaku sambil di sini (bukan lookup tujuannya).
+    await this.prisma.refreshToken
+      .deleteMany({ where: { userId, expiresAt: { lt: new Date() } } })
+      .catch(() => null);
+    const candidates = await this.prisma.refreshToken.findMany({
+      where: { userId, expiresAt: { gt: new Date() } },
+      orderBy: { createdAt: 'desc' },
     });
 
-    if (
-      !refreshTokenRecord ||
-      !(await bcrypt.compare(refreshTokenPlain, refreshTokenRecord.tokenHash))
-    ) {
+    let refreshTokenRecord: (typeof candidates)[number] | undefined;
+    for (const candidate of candidates) {
+      if (await bcrypt.compare(refreshTokenPlain, candidate.tokenHash)) {
+        refreshTokenRecord = candidate;
+        break;
+      }
+    }
+
+    if (!refreshTokenRecord) {
       throw new UnauthorizedException('Sesi tidak valid.');
     }
 
-    // SECURITY: cek masa berlaku token — row di DB tidak berarti token masih valid
-    if (
-      refreshTokenRecord.expiresAt &&
-      refreshTokenRecord.expiresAt.getTime() < Date.now()
-    ) {
-      // Hapus token expired
-      await this.prisma.refreshToken
-        .delete({ where: { id: refreshTokenRecord.id } })
-        .catch(() => null);
-      throw new UnauthorizedException('Sesi telah kedaluwarsa.');
-    }
-
-    //Jika valid, hapus token lama (Rotasi Tunggal)
+    //Jika valid, hapus token lama (Rotasi Tunggal, hanya sesi ini)
     await this.prisma.refreshToken.delete({
       where: { id: refreshTokenRecord.id },
     });
@@ -502,15 +572,18 @@ export class AuthService {
       where: { id: userId, deletedAt: null },
     });
 
-    if (!user) {
+    if (!user || user.isActive === false) {
       throw new UnauthorizedException('Pengguna tidak ditemukan.');
     }
 
     const userRolesArray = [user.role];
+    const hasSubscription = hasSubscriptionOverride !== false;
     const jwtPayload = {
       sub: user.id,
       email: user.email,
       roles: userRolesArray,
+      tenantId: user.tenantId ?? null,
+      hasSubscription,
     };
 
     //Terbitkan token baru
@@ -521,7 +594,7 @@ export class AuthService {
     });
 
     const newRefreshTokenPlain = await this.jwtService.signAsync(
-      { jti: Date.now().toString(), sub: user.id },
+      { jti: crypto.randomUUID(), sub: user.id, hasSubscription },
       {
         secret: this.configService.get<string>('JWT_REFRESH_SECRET'),
         expiresIn: (this.configService.get<string>('JWT_REFRESH_EXPIRES') ||

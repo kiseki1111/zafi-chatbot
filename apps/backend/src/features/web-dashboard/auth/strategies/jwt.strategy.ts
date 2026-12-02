@@ -3,9 +3,14 @@ import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { ConfigService } from '@nestjs/config';
 
-// Ekstraktor token dari cookie 'access_token', header Bearer, atau query param ?token= (untuk EventSource SSE)
+// Ekstraktor token dari cookie 'access_token', header Bearer, atau query param ?token= (khusus endpoint SSE /stream)
 const queryTokenExtractor = (req: any): string | null => {
-  if (req?.query?.token && typeof req.query.token === 'string') {
+  const path = String(req?.path || req?.originalUrl || '').split('?')[0];
+  if (
+    path.endsWith('/stream') &&
+    req?.query?.token &&
+    typeof req.query.token === 'string'
+  ) {
     return req.query.token;
   }
   return null;
@@ -55,6 +60,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       email: payload.email,
       roles: payload.roles || [],
       tenantId: payload.tenantId || null,
+      hasSubscription: payload.hasSubscription !== false,
     };
   }
 }

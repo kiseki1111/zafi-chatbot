@@ -174,6 +174,7 @@ export class HrisService {
     return {
       Accept: 'application/json',
       'X-Assistant-Key': apiKey,
+      Authorization: `Bearer ${apiKey}`,
     };
   }
 
@@ -271,15 +272,27 @@ export class HrisService {
   }
 
   getCutiBalance(tenantId: string | null, nik: string) {
-    return this.getFromHris(tenantId, false, `/karyawan/${nik}/cuti`);
+    return this.getFromHris(
+      tenantId,
+      false,
+      `/karyawan/${encodeURIComponent(nik)}/cuti`,
+    );
   }
 
   getPresensiSummary(tenantId: string | null, nik: string) {
-    return this.getFromHris(tenantId, false, `/karyawan/${nik}/presensi`);
+    return this.getFromHris(
+      tenantId,
+      false,
+      `/karyawan/${encodeURIComponent(nik)}/presensi`,
+    );
   }
 
   getSlipGaji(tenantId: string | null, nik: string) {
-    return this.getFromHris(tenantId, false, `/karyawan/${nik}/slip-gaji`);
+    return this.getFromHris(
+      tenantId,
+      false,
+      `/karyawan/${encodeURIComponent(nik)}/slip-gaji`,
+    );
   }
 
   // ponytail: endpoints integrasi konsol / hub HRD (daily, monthly, requests, employees)

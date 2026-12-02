@@ -2,8 +2,24 @@ import { BadRequestException, Injectable, Logger, NotFoundException } from '@nes
 import { PrismaService } from '../../core/prisma/prisma.service';
 import { HrisService } from './hris.service';
 
+// ponytail: kecualikan kata generik "admin" & "executive" agar Staf Admin Gudang / Sales Executive
+// tidak otomatis mendapat akses penuh data HR & slip gaji seluruh karyawan.
 export const HR_MANAGER_PATTERN =
-  /\b(hr|hrd|human\s*resource|manager|manajer|direktur|admin|administrator|owner|executive)\b/i;
+  /\b(hr|hrd|human\s*resource|manager|manajer|direktur|director|owner|ceo|cfo|cto|coo)\b/i;
+
+export function normalizeAssistantPhone(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || /@lid$/i.test(trimmed)) return '';
+  let clean = trimmed.split('@')[0].split(':')[0].replace(/\D/g, '');
+  if (clean.startsWith('0062')) {
+    clean = '62' + clean.slice(4);
+  } else if (clean.startsWith('0')) {
+    clean = '62' + clean.slice(1);
+  } else if (clean.startsWith('8')) {
+    clean = '62' + clean;
+  }
+  return clean;
+}
 
 export interface WhitelistItemDto {
   id: string;
@@ -43,13 +59,7 @@ export class HrisWhitelistService {
   ) {}
 
   normalizePhone(raw: string): string {
-    let clean = String(raw || '')
-      .replace(/@(c\.us|s\.whatsapp\.net|lid)$/i, '')
-      .replace(/\D/g, '');
-    if (clean.startsWith('0')) {
-      clean = '62' + clean.slice(1);
-    }
-    return clean;
+    return normalizeAssistantPhone(raw);
   }
 
   private toDto(row: any): WhitelistItemDto {
@@ -154,8 +164,10 @@ export class HrisWhitelistService {
     }
     const phone = this.normalizePhone(body?.phone);
     const name = String(body?.name || '').trim();
-    if (!phone || phone.length < 9 || !name) {
-      throw new BadRequestException('Nomor WhatsApp dan nama wajib diisi.');
+    if (!phone || phone.length < 9 || phone.length > 20 || !name) {
+      throw new BadRequestException(
+        'Nomor WhatsApp (9-20 digit) dan nama wajib diisi.',
+      );
     }
 
     const noteVal = body?.note !== undefined ? body.note.trim() || null : undefined;
@@ -197,14 +209,20 @@ export class HrisWhitelistService {
 
     const startedAt = Date.now();
     const hrisRes = await this.hrisService.getEmployeesList(tenantId);
+    if (hrisRes?.success === false) {
+      throw new BadRequestException(
+        hrisRes.message || 'Gagal mengambil daftar karyawan dari server HRIS.',
+      );
+    }
     const rawList: any[] = hrisRes?.data?.data || hrisRes?.data || [];
     const employees = Array.isArray(rawList) ? rawList : [];
 
     let syncedCount = 0;
+    const activePhones: string[] = [];
     for (const emp of employees) {
       const phone = this.normalizePhone(emp?.phone || emp?.no_hp || '');
       const name = String(emp?.name || emp?.nama_karyawan || '').trim();
-      if (!phone || phone.length < 9 || !name) continue;
+      if (!phone || phone.length < 9 || phone.length > 20 || !name) continue;
 
       const nik = emp?.nik ? String(emp.nik).trim() : null;
       const department = String(emp?.department || emp?.departemen || 'Operasional').trim();
@@ -229,11 +247,25 @@ export class HrisWhitelistService {
           position,
         },
       });
+      activePhones.push(phone);
       syncedCount++;
     }
 
+    // ponytail: karyawan yang sudah keluar (tidak lagi muncul di daftar aktif HRIS) wajib dinonaktifkan
+    // di sini juga -- kalau tidak, nomor WA-nya tetap bisa pakai Asisten HRD (lihat data pribadinya
+    // sendiri, atau data perusahaan kalau sempat berperan HR/manajer) selamanya setelah resign.
+    // SECURITY/SAFETY: kalau HRIS balas daftar KOSONG (kemungkinan glitch upstream, bukan benar-benar
+    // nol karyawan), jangan nonaktifkan semua whitelist tenant ini sekaligus.
+    const deactivated =
+      activePhones.length > 0
+        ? await this.prisma.hrisAssistantContact.updateMany({
+            where: { tenantId, enabled: true, phone: { notIn: activePhones } },
+            data: { enabled: false },
+          })
+        : { count: 0 };
+
     this.logger.log(
-      `[HrisWhitelist] Sync HRIS tenant=${tenantId} hrisOk=${hrisRes?.success !== false} fetched=${employees.length} synced=${syncedCount} (${Date.now() - startedAt}ms)`,
+      `[HrisWhitelist] Sync HRIS tenant=${tenantId} hrisOk=${hrisRes?.success !== false} fetched=${employees.length} synced=${syncedCount} deactivated=${deactivated.count} (${Date.now() - startedAt}ms)`,
     );
     const listData = await this.list(tenantId);
     return { ...listData, syncedCount };

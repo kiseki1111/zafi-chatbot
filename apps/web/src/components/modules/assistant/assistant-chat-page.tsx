@@ -71,6 +71,19 @@ type FilterKey = "all" | "active" | "blocked" | "hr";
 const HR_MANAGER_PATTERN =
   /\b(hr|hrd|human\s*resource|manager|manajer|direktur|admin|administrator|owner|executive)\b/i;
 
+// ponytail: mediaUrl datang dari pesan WhatsApp masuk (bisa dipalsukan via sender yang disusupi) --
+// tolak javascript:/data: dkk sebelum dipakai sebagai href, cuma izinkan path relatif & http(s).
+function isSafeMediaUrl(url: string | null | undefined): url is string {
+  if (!url) return false;
+  if (url.startsWith("/")) return true;
+  try {
+    const parsed = new URL(url, window.location.origin);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 function getInitials(name: string): string {
   const parts = (name || "?").trim().split(/\s+/).filter(Boolean);
   if (parts.length === 0) return "?";
@@ -871,7 +884,7 @@ export function AssistantChatPage() {
                                 : "bg-muted/70 text-foreground border border-border/60 rounded-tl-xs"
                           )}
                         >
-                          {m.mediaUrl && m.messageType === "image" && (
+                          {isSafeMediaUrl(m.mediaUrl) && m.messageType === "image" && (
                             <a
                               href={m.mediaUrl}
                               target="_blank"
@@ -885,7 +898,7 @@ export function AssistantChatPage() {
                               />
                             </a>
                           )}
-                          {m.mediaUrl && m.messageType !== "image" && (
+                          {isSafeMediaUrl(m.mediaUrl) && m.messageType !== "image" && (
                             <a
                               href={m.mediaUrl}
                               target="_blank"

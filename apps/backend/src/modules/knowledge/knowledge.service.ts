@@ -605,17 +605,14 @@ ${cleanDesc ? `Keterangan: ${cleanDesc}` : ''}`.trim();
    * Membaca isi dokumen pengetahuan dan membaginya menjadi potongan-potongan topik mandiri.
    */
   async previewSplitKnowledge(id: string, tenantId?: string) {
-    let item: any = null;
-    if (tenantId) {
-      item = await this.prisma.knowledgeBase.findFirst({
-        where: { id, tenantId },
-      });
-    }
-    if (!item) {
-      item = await this.prisma.knowledgeBase.findUnique({
-        where: { id },
-      });
-    }
+    // ponytail: wajib terisolasi ke tenantId jika disediakan; jangan fallback lintas-tenant
+    const item = tenantId
+      ? await this.prisma.knowledgeBase.findFirst({
+          where: { id, tenantId },
+        })
+      : await this.prisma.knowledgeBase.findUnique({
+          where: { id },
+        });
     if (!item) {
       throw new NotFoundException('Knowledge not found');
     }

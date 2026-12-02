@@ -16,6 +16,7 @@ import {
   Optional,
   UseGuards,
   OnApplicationBootstrap,
+  OnApplicationShutdown,
 } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
@@ -36,11 +37,33 @@ import { resolveTenantCapacity } from '../../features/web-dashboard/tenant/tenan
 
 @UseGuards(JwtAuthGuard)
 @Controller('api/v1/waha')
-export class WahaController implements OnApplicationBootstrap {
+export class WahaController
+  implements OnApplicationBootstrap, OnApplicationShutdown
+{
   private readonly logger = new Logger(WahaController.name);
 
   // Queue for CLI Mock output
   private cliOutputQueue: any[] = [];
+
+  onApplicationShutdown() {
+    for (const entry of this.assistantDebounceMap.values()) {
+      clearTimeout(entry.timer);
+    }
+    this.assistantDebounceMap.clear();
+  }
+
+  private readonly assistantProcessingChain = new Map<string, Promise<void>>();
+
+  private getAssistantSessionConfig(sessionName: string): {
+    hrdSession: string | null;
+    isAssistant: boolean;
+  } {
+    const hrdSession = this.hrisAssistantRelay?.dedicatedSession?.() || null;
+    const isAssistant =
+      sessionName.startsWith('asisten-') ||
+      Boolean(hrdSession && sessionName === hrdSession);
+    return { hrdSession, isAssistant };
+  }
 
   // ponytail: dedupe webhook retry / recovery agar satu pesan customer tidak diproses AI dua kali
   private processedInbound = new Map<string, number>();
@@ -168,12 +191,19 @@ export class WahaController implements OnApplicationBootstrap {
   }
 
   private async recoverUnrepliedMessages() {
+    const { hrdSession } = this.getAssistantSessionConfig('');
+    const assistantExclude = [
+      { instanceName: { not: 'CLI_TEST_SESSION' } },
+      { instanceName: { not: { startsWith: 'asisten-' } } },
+      ...(hrdSession ? [{ instanceName: { not: hrdSession } }] : []),
+    ];
     // 1. Recover pesan berstatus PENDING_RETRY yang sempat gagal dikirim ke WAHA
     try {
       const pendingRetryMessages = await this.prisma.message.findMany({
         where: {
           status: 'PENDING_RETRY',
           senderType: 'bot',
+          conversation: { AND: assistantExclude },
         },
         include: {
           conversation: {
@@ -253,7 +283,7 @@ export class WahaController implements OnApplicationBootstrap {
     const unrepliedConversations = await this.prisma.conversation.findMany({
       where: {
         mode: 'bot',
-        instanceName: { not: 'CLI_TEST_SESSION' },
+        AND: assistantExclude,
         lastMessageAt: { gte: fifteenMinutesAgo },
       },
       include: {
@@ -367,32 +397,57 @@ export class WahaController implements OnApplicationBootstrap {
         throw new BadRequestException('Nama sesi bot WhatsApp wajib diisi');
       }
 
+      if (req?.user?.hasSubscription === false) {
+        throw new ForbiddenException(
+          'Langganan aktif diperlukan untuk mengelola sesi WhatsApp.',
+        );
+      }
+
       const cleanName = name.trim().replace(/\s+/g, '-').toLowerCase();
 
-      const isSuper = req?.user?.roles?.includes('superadmin');
+      const isSuper =
+        req?.user?.roles?.some((r: string) => r?.toLowerCase() === 'superadmin') ||
+        req?.user?.role?.toLowerCase() === 'superadmin';
+      const userRoles: string[] = Array.isArray(req?.user?.roles)
+        ? req.user.roles
+        : req?.user?.role
+          ? [req.user.role]
+          : [];
+      const isOperatorOrMarketing =
+        !isSuper &&
+        userRoles.some((r) =>
+          ['operator', 'marketing'].includes(String(r).toLowerCase()),
+        );
+      if (isOperatorOrMarketing && cleanName.startsWith('asisten-')) {
+        throw new ForbiddenException(
+          'Hanya Manager atau Administrator yang dapat membuat sesi Asisten HRD.',
+        );
+      }
+
       const effectiveTenantId = isSuper
         ? tenantId && tenantId !== 'undefined' && tenantId !== 'null'
           ? tenantId
           : req?.user?.tenantId
         : req?.user?.tenantId;
+      if (!isSuper && !effectiveTenantId) {
+        throw new ForbiddenException(
+          'Akun Anda tidak terhubung dengan tenant manapun.',
+        );
+      }
 
-      // Cek apakah nama instance sudah digunakan oleh tenant lain
+      // Cek apakah nama instance sudah digunakan oleh tenant lain atau belum tertaut
       const existing = await this.prisma.whatsappInstance.findUnique({
         where: { instanceName: cleanName },
       });
 
-      if (
-        existing &&
-        existing.tenantId &&
-        existing.tenantId !== effectiveTenantId
-      ) {
+      if (existing && !isSuper && existing.tenantId !== effectiveTenantId) {
         throw new BadRequestException(
-          `Nama sesi "${cleanName}" sudah digunakan oleh akun lain. Silakan pilih nama lain.`,
+          `Nama sesi "${cleanName}" sudah digunakan atau belum tertaut ke akun Anda. Silakan pilih nama lain.`,
         );
       }
 
-      // ponytail: validasi batas kuota nomor WhatsApp per tier
-      if (effectiveTenantId) {
+      // ponytail: validasi batas kuota nomor WhatsApp CS per tier (sesi asisten-* terpisah)
+      if (effectiveTenantId && !cleanName.startsWith('asisten-')) {
         const tenant = this.prisma.tenant?.findUnique
           ? await Promise.resolve(
               this.prisma.tenant.findUnique({
@@ -406,7 +461,10 @@ export class WahaController implements OnApplicationBootstrap {
             const instanceCount = this.prisma.whatsappInstance?.count
               ? ((await Promise.resolve(
                   this.prisma.whatsappInstance.count({
-                    where: { tenantId: effectiveTenantId },
+                    where: {
+                      tenantId: effectiveTenantId,
+                      instanceName: { not: { startsWith: 'asisten-' } },
+                    },
                   }),
                 ).catch(() => 0)) ?? 0)
               : 0;
@@ -424,11 +482,12 @@ export class WahaController implements OnApplicationBootstrap {
       if (process.env.WEBHOOK_URL) {
         rawWebhooks.push(process.env.WEBHOOK_URL);
       }
-      if (
-        webhookUrl &&
-        !webhookUrl.includes('localhost') &&
-        !webhookUrl.includes('127.0.0.1')
-      ) {
+      const isPrivateWebhook = webhookUrl
+        ? typeof (this.wahaService as any)?.isInternalOrPrivateUrl === 'function'
+          ? (this.wahaService as any).isInternalOrPrivateUrl(webhookUrl)
+          : webhookUrl.includes('localhost') || webhookUrl.includes('127.0.0.1')
+        : false;
+      if (webhookUrl && !isPrivateWebhook) {
         rawWebhooks.push(webhookUrl);
       }
 
@@ -449,7 +508,7 @@ export class WahaController implements OnApplicationBootstrap {
         effectiveTenantId,
       );
     } catch (error) {
-      if (error instanceof BadRequestException) {
+      if (error instanceof ForbiddenException || error instanceof BadRequestException) {
         throw error;
       }
       if (error.response?.status === 422) {
@@ -472,6 +531,28 @@ export class WahaController implements OnApplicationBootstrap {
       req?.user?.roles?.some((r: string) => r?.toLowerCase() === 'superadmin') ||
       req?.user?.role?.toLowerCase() === 'superadmin';
     if (isSuper) return;
+
+    if (req?.user?.hasSubscription === false) {
+      throw new ForbiddenException(
+        'Akses ditolak: Langganan aktif diperlukan.',
+      );
+    }
+
+    const userRoles: string[] = Array.isArray(req?.user?.roles)
+      ? req.user.roles
+      : req?.user?.role
+        ? [req.user.role]
+        : [];
+    if (
+      instanceName.toLowerCase().startsWith('asisten-') &&
+      userRoles.some((r) =>
+        ['operator', 'marketing'].includes(String(r).toLowerCase()),
+      )
+    ) {
+      throw new ForbiddenException(
+        'Akses ditolak: Sesi Asisten HRD hanya dapat dikelola oleh Manager atau Administrator.',
+      );
+    }
 
     const tenantId = req?.user?.tenantId;
     if (!tenantId) {
@@ -496,7 +577,6 @@ export class WahaController implements OnApplicationBootstrap {
     }
   }
 
-  @Public()
   @Get('contacts/check-exists')
   async checkContactExists(
     @Query('phone') phone: string,
@@ -506,15 +586,20 @@ export class WahaController implements OnApplicationBootstrap {
     if (!phone) {
       throw new BadRequestException('Parameter phone wajib diisi');
     }
+    if (req?.user?.hasSubscription === false) {
+      throw new ForbiddenException('Langganan aktif diperlukan.');
+    }
 
     const clean = (phone || '').replace(/\D/g, '').replace(/^0/, '62');
     if (clean.length < 8) {
       return { exists: false, message: 'Nomor telepon terlalu pendek' };
     }
 
-    // Cari sesi WAHA yang sedang WORKING untuk memeriksa nomor (bisa sesi tenant ini atau sesi aktif gateway)
+    // Cari sesi WAHA milik tenant ini yang sedang WORKING
     let sessionName = session;
-    if (!sessionName) {
+    if (sessionName) {
+      await this.ensureInstanceBelongsToUserTenant(sessionName, req);
+    } else {
       const tenantId = req?.user?.tenantId;
       if (tenantId) {
         const tenantInst = await this.prisma.whatsappInstance.findFirst({
@@ -523,18 +608,11 @@ export class WahaController implements OnApplicationBootstrap {
         sessionName = tenantInst?.instanceName;
       }
       if (!sessionName) {
-        const anyWorking = await this.prisma.whatsappInstance.findFirst({
-          where: { status: 'WORKING' },
-          orderBy: { updatedAt: 'desc' },
-        });
-        sessionName = anyWorking?.instanceName;
-      }
-      if (!sessionName) {
         return {
           exists: null,
           checked: false,
           reason: 'NO_ACTIVE_SESSION',
-          message: 'Belum ada sesi WhatsApp yang terhubung untuk memeriksa nomor.',
+          message: 'Belum ada sesi WhatsApp milik perusahaan Anda yang terhubung untuk memeriksa nomor.',
         };
       }
     }
@@ -716,12 +794,30 @@ export class WahaController implements OnApplicationBootstrap {
     const pathPart =
       idx !== -1 ? req.url.substring(idx + '/files/'.length) : '';
     const firstSegment = decodeURIComponent(pathPart.split('/')[0] || '');
-    const maybeInstance = await this.prisma.whatsappInstance.findUnique({
-      where: { instanceName: firstSegment },
-    });
+    if (!firstSegment) {
+      throw new ForbiddenException('Akses ditolak: Sesi WAHA tidak valid');
+    }
+    const maybeInstance =
+      (await this.prisma.whatsappInstance
+        .findFirst({
+          where: { instanceName: { equals: firstSegment, mode: 'insensitive' } },
+        })
+        .catch(() => null)) ||
+      (await this.prisma.whatsappInstance.findUnique({
+        where: { instanceName: firstSegment },
+      }));
+    const isSuper =
+      req?.user?.roles?.some((r: string) => r?.toLowerCase() === 'superadmin') ||
+      req?.user?.role?.toLowerCase() === 'superadmin';
+    if (!maybeInstance && !isSuper) {
+      throw new ForbiddenException('Akses ditolak: Sesi WAHA tidak dikenal');
+    }
     if (maybeInstance) {
       // Di luar try/catch: biar ForbiddenException lempar 403 asli, bukan ketangkep jadi 404 di bawah.
-      await this.ensureInstanceBelongsToUserTenant(firstSegment, req);
+      await this.ensureInstanceBelongsToUserTenant(
+        maybeInstance.instanceName,
+        req,
+      );
     }
     try {
       const file = await this.wahaService.getMediaStreamOrBuffer(pathPart);
@@ -872,15 +968,22 @@ export class WahaController implements OnApplicationBootstrap {
       const isSecretMatch =
         headerSecret === configuredSecret || querySecret === configuredSecret;
 
-      // ponytail: jika request berasal dari jaringan internal Docker (server-to-server internal),
-      // izinkan agar sesi default WAHA tidak terblokir saat startup/restart container.
+      // ponytail: hanya bypass secret untuk request container-to-container internal tanpa header proxy
+      const hasProxyHeaders = Boolean(
+        req?.headers?.['x-forwarded-for'] ||
+          req?.headers?.['x-forwarded-host'] ||
+          req?.headers?.['x-real-ip'] ||
+          req?.headers?.['cf-connecting-ip'],
+      );
       const clientIp = (req?.ip || req?.connection?.remoteAddress || '').replace(/^.*:/, '');
       const isInternalNetwork =
-        clientIp === '127.0.0.1' ||
-        clientIp === 'localhost' ||
-        clientIp.startsWith('172.') ||
-        clientIp.startsWith('10.') ||
-        clientIp.startsWith('192.168.');
+        !hasProxyHeaders &&
+        (clientIp === '127.0.0.1' ||
+          clientIp === 'localhost' ||
+          clientIp === '::1' ||
+          /^10\./.test(clientIp) ||
+          /^172\.(1[6-9]|2\d|3[01])\./.test(clientIp) ||
+          /^192\.168\./.test(clientIp));
 
       if (!isSecretMatch && !isInternalNetwork) {
         this.logger.warn(
@@ -952,6 +1055,10 @@ export class WahaController implements OnApplicationBootstrap {
       }
     }
 
+    const sessionTenantId: string | null = sessionInstance?.tenantId || null;
+    const { isAssistant: isAssistantSession } =
+      this.getAssistantSessionConfig(sessionName);
+
     if (payload?.event === 'message') {
       const message = payload.payload;
       const sender = message?.from;
@@ -992,13 +1099,12 @@ export class WahaController implements OnApplicationBootstrap {
         );
     }
 
-    // Handle call.received: Tolak otomatis dan catat pesan notifikasi
+    // Handle call.received: Tolak otomatis dan catat pesan notifikasi (hanya untuk sesi CS, isolasi dari sesi Asisten)
     if (payload?.event === 'call.received' || payload?.event === 'call') {
       const callData = payload.payload;
       const caller =
         callData?.from || callData?.caller || callData?.participant;
       const callId = callData?.id;
-      const sessionName = payload.session;
 
       this.logger.log(`[PANGGILAN MASUK] Dari: ${caller} | Call ID: ${callId}`);
 
@@ -1006,7 +1112,7 @@ export class WahaController implements OnApplicationBootstrap {
         this.wahaService.rejectCall(sessionName, callId).catch(() => null);
       }
 
-      if (caller && sessionName) {
+      if (caller && sessionName && !isAssistantSession) {
         const cleanCaller = caller
           .replace(/@(c\.us|s\.whatsapp\.net)$/i, '')
           .replace(/^\+/, '');
@@ -1082,7 +1188,6 @@ export class WahaController implements OnApplicationBootstrap {
     // Handle event 'message' (dan 'message.any' untuk sinkronisasi pesan keluar WhatsApp web)
     if (payload?.event === 'message' || payload?.event === 'message.any') {
       const message = payload.payload;
-      const sessionName = payload.session;
       // ponytail: terima semua JID personal (termasuk LID baru), tolak grup/broadcast/newsletter saja.
       // Regex nomor ketat sebelumnya membuat pesan dari nomor/LID baru ikut terbuang.
       const isDirectPhone = (jid?: string): boolean =>
@@ -1188,7 +1293,6 @@ export class WahaController implements OnApplicationBootstrap {
         extractedMediaUrl = `/api/v1/waha/media/${sessionName}/${encodeURIComponent(msgId)}`;
       }
 
-      let sessionTenantId: string | null = null;
       // ponytail: outbound tidak boleh memakai pushname pengirim (nama bot) sebagai nama kontak,
       // dan self-chat (bot mengirim ke nomornya sendiri) tidak perlu dibuat jadi percakapan.
       if (
@@ -1203,16 +1307,14 @@ export class WahaController implements OnApplicationBootstrap {
         return { status: 'ignored_self_chat' };
       }
 
-      if (sessionName && isDirectPhone(rawNumber)) {
+      // ponytail: sesi Asisten Personal (`asisten-*` & `hrdSession`) TIDAK pernah menyimpan kontak/pesan ke CRM CS
+      if (sessionName && isDirectPhone(rawNumber) && !isAssistantSession) {
         const contactName = message.fromMe
           ? null
           : message._data?.notifyName || message.sender?.pushname || null;
 
         try {
-          const inst = await this.prisma.whatsappInstance.findUnique({
-            where: { instanceName: sessionName },
-          });
-          sessionTenantId = inst?.tenantId || null;
+          const crmTenantId = sessionTenantId;
 
           const phoneConditions = [
             { phone: contactNumber },
@@ -1926,12 +2028,6 @@ export class WahaController implements OnApplicationBootstrap {
                 `[WahaController] Session asisten "${sessionName}" tidak punya tenantId; pesan diabaikan.`,
               );
             } else {
-              const incomingMediaUrl =
-                storedMediaUrl ||
-                extractedMediaUrl ||
-                mediaUrls?.[0] ||
-                audioUrl ||
-                null;
               const incomingMsgType = isImageMsg
                 ? 'image'
                 : isAudioMsg
@@ -1941,9 +2037,38 @@ export class WahaController implements OnApplicationBootstrap {
                     : isMediaMsg
                       ? 'document'
                       : 'text';
-              const mediaPayload = incomingMediaUrl
-                ? { messageType: incomingMsgType, mediaUrl: incomingMediaUrl }
-                : undefined;
+              const resolveWhitelistedMedia = async (): Promise<
+                { messageType?: string; mediaUrl?: string | null } | undefined
+              > => {
+                let mediaLink =
+                  storedMediaUrl ||
+                  extractedMediaUrl ||
+                  mediaUrls?.[0] ||
+                  audioUrl ||
+                  null;
+                if (
+                  isMediaMsg &&
+                  extractedMediaUrl &&
+                  !storedMediaUrl &&
+                  typeof (this.hrisAssistant as any).isSenderWhitelisted ===
+                    'function'
+                ) {
+                  const allowed = await (
+                    this.hrisAssistant as any
+                  ).isSenderWhitelisted(sessionTenantId, sender);
+                  if (!allowed) return undefined;
+                  storedMediaUrl =
+                    (await this.wahaService.downloadAndStoreMedia(
+                      sessionName,
+                      msgId,
+                      extractedMediaUrl,
+                    )) || null;
+                  mediaLink = storedMediaUrl || mediaLink;
+                }
+                return mediaLink
+                  ? { messageType: incomingMsgType, mediaUrl: mediaLink }
+                  : undefined;
+              };
 
               const canDebounce =
                 process.env.NODE_ENV !== 'test' &&
@@ -1955,6 +2080,7 @@ export class WahaController implements OnApplicationBootstrap {
               );
 
               if (!canDebounce) {
+                const mediaPayload = await resolveWhitelistedMedia();
                 const res = mediaPayload
                   ? await this.hrisAssistant.handleMessage(
                       sessionTenantId,
@@ -1981,6 +2107,7 @@ export class WahaController implements OnApplicationBootstrap {
                     );
                 }
               } else {
+                const mediaPayload = await resolveWhitelistedMedia();
                 // 1. Catat pesan masuk ke DB + SSE segera (tanpa sendSeen / centang biru)
                 const rec = await this.hrisAssistant.recordIncomingMessageIfWhitelisted(
                   sessionTenantId,
@@ -1993,7 +2120,13 @@ export class WahaController implements OnApplicationBootstrap {
                     `[WahaController] Pesan Asisten HRD diabaikan sebelum debounce session=${sessionName} tenant=${sessionTenantId} sender=${sender} (non-whitelist/kosong)`,
                   );
                 } else {
-                  const bufKey = `${sessionName}:${sender}`;
+                  const canonicalSender =
+                    sender
+                      .split('@')[0]
+                      .split(':')[0]
+                      .replace(/\D/g, '')
+                      .replace(/^0/, '62') || sender;
+                  const bufKey = `${sessionName}:${canonicalSender}`;
                   const existingBuf = this.assistantDebounceMap.get(bufKey);
                   const chunkText = (text || '').trim();
                   if (existingBuf) {
@@ -2007,57 +2140,76 @@ export class WahaController implements OnApplicationBootstrap {
                     `[WahaController] Debounce 15s Asisten HRD session=${sessionName} sender=${sender} chunks=${texts.length}`,
                   );
 
-                  const timer = setTimeout(async () => {
+                  const timer = setTimeout(() => {
                     const entry = this.assistantDebounceMap.get(bufKey);
-                    this.assistantDebounceMap.delete(bufKey);
+                    if (entry?.timer === timer) {
+                      this.assistantDebounceMap.delete(bufKey);
+                    }
                     const combinedText = (entry?.texts || texts).join('\n').trim();
                     const finalMedia = entry?.media || latestMedia;
-                    const startedAt = Date.now();
 
-                    try {
-                      this.hrisAssistant?.emitTyping?.(sessionTenantId, sender, true);
-                      await this.wahaService
-                        .sendTypingPresence?.(sessionName, sender)
-                        .catch(() => {});
-
-                      const res = await this.hrisAssistant!.handleMessage(
-                        sessionTenantId,
-                        sender,
-                        combinedText,
-                        'whatsapp',
-                        finalMedia,
-                        { skipUserPersist: true },
-                      );
-                      this.logger.log(
-                        `[WahaController] Hasil Asisten HRD session=${sessionName} sender=${sender} handled=${res.handled} blocked=${Boolean(res.blockedByWhitelist)} tools=[${res.toolsUsed?.join(',') || '-'}] (${Date.now() - startedAt}ms)`,
-                      );
-
-                      if (res.handled && res.reply) {
-                        const typingDelayMs = 3000 + Math.floor(Math.random() * 1000);
-                        await new Promise((resolve) => setTimeout(resolve, typingDelayMs));
-                        await this.wahaService
-                          .stopTypingPresence?.(sessionName, sender)
-                          .catch(() => {});
-                        await this.wahaService
-                          .sendText(sessionName, sender, res.reply)
-                          .then(() =>
-                            this.logger.log(
-                              `[WahaController] Balasan Asisten HRD terkirim session=${sessionName} sender=${sender} replyLen=${res.reply!.length}`,
-                            ),
-                          )
-                          .catch((err) =>
-                            this.logger.warn(
-                              `[WahaController] Gagal kirim balasan Asisten HRD ke WAHA: ${err?.message || err}`,
-                            ),
+                    const prev =
+                      this.assistantProcessingChain.get(bufKey) ||
+                      Promise.resolve();
+                    const nextTask = prev
+                      .catch(() => {})
+                      .then(async () => {
+                        const startedAt = Date.now();
+                        try {
+                          this.hrisAssistant?.emitTyping?.(
+                            sessionTenantId,
+                            sender,
+                            true,
                           );
-                      } else {
-                        await this.wahaService
-                          .stopTypingPresence?.(sessionName, sender)
-                          .catch(() => {});
+                          await this.wahaService
+                            .sendTypingPresence?.(sessionName, sender)
+                            .catch(() => {});
+
+                          const res = await this.hrisAssistant!.handleMessage(
+                            sessionTenantId,
+                            sender,
+                            combinedText,
+                            'whatsapp',
+                            finalMedia,
+                            { skipUserPersist: true },
+                          );
+                          this.logger.log(
+                            `[WahaController] Hasil Asisten HRD session=${sessionName} sender=${sender} handled=${res.handled} blocked=${Boolean(res.blockedByWhitelist)} tools=[${res.toolsUsed?.join(',') || '-'}] (${Date.now() - startedAt}ms)`,
+                          );
+
+                          if (res.handled && res.reply) {
+                            await this.wahaService
+                              .sendText(sessionName, sender, res.reply)
+                              .then(() =>
+                                this.logger.log(
+                                  `[WahaController] Balasan Asisten HRD terkirim session=${sessionName} sender=${sender} replyLen=${res.reply!.length}`,
+                                ),
+                              )
+                              .catch((err) =>
+                                this.logger.warn(
+                                  `[WahaController] Gagal kirim balasan Asisten HRD ke WAHA: ${err?.message || err}`,
+                                ),
+                              );
+                          } else {
+                            await this.wahaService
+                              .stopTypingPresence?.(sessionName, sender)
+                              .catch(() => {});
+                          }
+                        } finally {
+                          this.hrisAssistant?.emitTyping?.(
+                            sessionTenantId,
+                            sender,
+                            false,
+                          );
+                        }
+                      });
+
+                    this.assistantProcessingChain.set(bufKey, nextTask);
+                    nextTask.finally(() => {
+                      if (this.assistantProcessingChain.get(bufKey) === nextTask) {
+                        this.assistantProcessingChain.delete(bufKey);
                       }
-                    } finally {
-                      this.hrisAssistant?.emitTyping?.(sessionTenantId, sender, false);
-                    }
+                    });
                   }, 15000);
 
                   this.assistantDebounceMap.set(bufKey, {
@@ -2102,9 +2254,8 @@ export class WahaController implements OnApplicationBootstrap {
           .catch((e) => this.logger.warn(`Failed to update ACK: ${e.message}`));
       }
     } else if (payload?.event === 'session.status') {
-      const sessionName = payload.session;
       const status = payload.payload?.status;
-      if (sessionName && status) {
+      if (sessionName && sessionName !== 'unknown' && status) {
         const isDisconnectEvent = status === 'STOPPED' || status === 'FAILED';
         // ponytail: WAHA didaftarkan di 2 webhook URL (eksternal + internal docker), jadi satu
         // event session.status yang sama terkirim dobel. Dedupe pakai id unik event dari WAHA
@@ -2196,8 +2347,16 @@ export class WahaController implements OnApplicationBootstrap {
       })
       .catch(() => null);
 
-    const tenantName = inst?.tenant?.name || 'Tanpa Tenant (Global)';
-    const phone = inst?.phone ? `+${inst.phone}` : '-';
+    const escapeHtml = (val: string) =>
+      String(val)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    const tenantName = escapeHtml(inst?.tenant?.name || 'Tanpa Tenant (Global)');
+    const phone = escapeHtml(inst?.phone ? `+${inst.phone}` : '-');
+    const safeSession = escapeHtml(sessionName);
+    const safeStatus = escapeHtml(status);
+    const safeReason = escapeHtml(reason);
     const timestamp = new Date().toLocaleString('id-ID', {
       timeZone: 'Asia/Jakarta',
     });
@@ -2205,9 +2364,9 @@ export class WahaController implements OnApplicationBootstrap {
     const text =
       `🚨 <b>[SESI WHATSAPP TERPUTUS]</b>\n\n` +
       `🏢 <b>Tenant:</b> ${tenantName}\n` +
-      `📱 <b>Nomor / Sesi:</b> ${phone} (<code>${sessionName}</code>)\n` +
-      `⚠️ <b>Status:</b> ${status}\n` +
-      `🔍 <b>Penyebab:</b> <code>${reason}</code>\n` +
+      `📱 <b>Nomor / Sesi:</b> ${phone} (<code>${safeSession}</code>)\n` +
+      `⚠️ <b>Status:</b> ${safeStatus}\n` +
+      `🔍 <b>Penyebab:</b> <code>${safeReason}</code>\n` +
       `⏰ <b>Waktu:</b> ${timestamp} WIB\n\n` +
       `👉 <i>Buka Dashboard ZAF SAPA &gt; Pengaturan &gt; Scan QR ulang.</i>`;
 

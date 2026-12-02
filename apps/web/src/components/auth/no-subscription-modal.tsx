@@ -124,16 +124,18 @@ export function NoSubscriptionModal() {
               <span>Keluar (Logout)</span>
             </Button>
 
-            <div className="pt-1 text-center">
-              <button
-                type="button"
-                onClick={() => updateUser({ hasSubscription: true })}
-                className="inline-flex items-center gap-1.5 text-xs text-muted-foreground/70 hover:text-foreground underline underline-offset-4 transition-colors cursor-pointer"
-              >
-                <Eye className="h-3.5 w-3.5" />
-                <span>Mode Pengujian: Pratinjau Antarmuka</span>
-              </button>
-            </div>
+            {isLocal && (
+              <div className="pt-1 text-center">
+                <button
+                  type="button"
+                  onClick={() => updateUser({ hasSubscription: true })}
+                  className="inline-flex items-center gap-1.5 text-xs text-muted-foreground/70 hover:text-foreground underline underline-offset-4 transition-colors cursor-pointer"
+                >
+                  <Eye className="h-3.5 w-3.5" />
+                  <span>Mode Pengujian: Pratinjau Antarmuka (dev only)</span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </div>

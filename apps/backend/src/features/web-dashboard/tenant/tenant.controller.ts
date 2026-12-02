@@ -49,12 +49,16 @@ export class TenantController {
     return user.tenantId;
   }
 
-  private ensureSuperadmin(req: any) {
+  private isSuperadminUser(req: any): boolean {
     const user = req?.user;
-    const isSuper =
+    return Boolean(
       user?.roles?.some((r: string) => r?.toLowerCase() === 'superadmin') ||
-      user?.role?.toLowerCase() === 'superadmin';
-    if (!isSuper) {
+        user?.role?.toLowerCase() === 'superadmin',
+    );
+  }
+
+  private ensureSuperadmin(req: any) {
+    if (!this.isSuperadminUser(req)) {
       throw new ForbiddenException(
         'Akses ditolak: Hanya Superadmin yang berhak mengakses fungsi ini.',
       );
@@ -63,12 +67,31 @@ export class TenantController {
 
   private ensureTenantAccess(tenantId: string, req: any) {
     const user = req?.user;
-    const isSuper =
-      user?.roles?.some((r: string) => r?.toLowerCase() === 'superadmin') ||
-      user?.role?.toLowerCase() === 'superadmin';
-    if (!isSuper && user?.tenantId !== tenantId) {
+    if (!this.isSuperadminUser(req) && user?.tenantId !== tenantId) {
       throw new ForbiddenException(
         'Akses ditolak: Anda tidak berhak mengelola data tenant lain.',
+      );
+    }
+  }
+
+  // ponytail: operator/marketing tidak boleh mengelola akun staf meski berada di tenant yang sama
+  private ensureTenantManagerOrAdmin(tenantId: string, req: any) {
+    this.ensureTenantAccess(tenantId, req);
+    if (this.isSuperadminUser(req)) return;
+    const user = req?.user;
+    const rawRoles: string[] = Array.isArray(user?.roles)
+      ? user.roles
+      : user?.role
+        ? [user.role]
+        : [];
+    const allowed = rawRoles.some((r) =>
+      ['manager', 'administrator', 'owner', 'admin', 'superadmin'].includes(
+        String(r).toLowerCase(),
+      ),
+    );
+    if (!allowed) {
+      throw new ForbiddenException(
+        'Akses ditolak: Hanya Manager atau Administrator yang berhak mengelola akun staf.',
       );
     }
   }
@@ -431,7 +454,7 @@ export class TenantController {
       allowedMenus?: string[];
     },
   ) {
-    this.ensureTenantAccess(tenantId, req);
+    this.ensureTenantManagerOrAdmin(tenantId, req);
     return this.tenantService.createTenantStaff(tenantId, body);
   }
 
@@ -465,8 +488,13 @@ export class TenantController {
       allowedMenus?: string[];
     },
   ) {
-    this.ensureTenantAccess(tenantId, req);
-    return this.tenantService.updateTenantStaff(tenantId, userId, body);
+    this.ensureTenantManagerOrAdmin(tenantId, req);
+    return this.tenantService.updateTenantStaff(
+      tenantId,
+      userId,
+      body,
+      this.isSuperadminUser(req),
+    );
   }
 
   // Superadmin / Manager: Hapus akun pengguna/staf klien
@@ -476,7 +504,7 @@ export class TenantController {
     @Param('userId') userId: string,
     @Req() req: any,
   ) {
-    this.ensureTenantAccess(tenantId, req);
+    this.ensureTenantManagerOrAdmin(tenantId, req);
     return this.tenantService.deleteTenantStaff(tenantId, userId);
   }
 }

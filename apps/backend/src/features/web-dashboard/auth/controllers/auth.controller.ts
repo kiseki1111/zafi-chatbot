@@ -34,13 +34,7 @@ export class AuthController {
     @Res({ passthrough: true }) res: Response,
   ) {
     const result = await this.authService.login(loginDto, ip, userAgent);
-    res.cookie('access_token', result.accessToken, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-      path: '/',
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-    });
+    this.setAuthCookies(res, result.accessToken, result.refreshToken);
     return result;
   }
 
@@ -60,29 +54,70 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   async logout(@Req() req: any, @Res({ passthrough: true }) res: Response) {
     res.clearCookie('access_token', { path: '/' });
+    res.clearCookie('refresh_token', { path: '/' });
     return this.authService.logout(req.user.sub);
   }
 
   //mengatur request refresh token untuk mendapatkan token akses baru
+  //SECURITY: refresh token dibaca dari httpOnly cookie, bukan dari body -- frontend tidak perlu
+  //(dan tidak boleh) menyimpan refresh token di JS/localStorage. Body tetap didukung untuk kompatibilitas.
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
-  async refresh(@Body() body: { refreshTokenPlain: string }) {
-    // SECURITY: extract userId dari JWT refresh token, bukan percaya body.userId dari klien
-    let userId: string;
-    try {
-      const payload = JSON.parse(
-        Buffer.from(
-          body.refreshTokenPlain.split('.')[1],
-          'base64',
-        ).toString(),
-      );
-      userId = payload.sub;
-    } catch {
+  async refresh(
+    @Req() req: any,
+    @Body() body: { refreshTokenPlain?: string },
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const tokenPlain = this.extractRefreshToken(req, body);
+    if (!tokenPlain) {
       throw new UnauthorizedException('Refresh token tidak valid.');
     }
-    if (!userId) {
-      throw new UnauthorizedException('Refresh token tidak valid.');
+    const verified = await this.authService.verifyRefreshToken(tokenPlain);
+    const result = await this.authService.refreshTokens(
+      verified.sub,
+      tokenPlain,
+      verified.hasSubscription,
+    );
+    this.setAuthCookies(res, result.accessToken, result.refreshToken);
+    return result;
+  }
+
+  private extractRefreshToken(
+    req: any,
+    body: { refreshTokenPlain?: string },
+  ): string {
+    if (req?.cookies?.refresh_token) {
+      return String(req.cookies.refresh_token).trim();
     }
-    return this.authService.refreshTokens(userId, body.refreshTokenPlain);
+    const cookieHeader = req?.headers?.cookie;
+    if (typeof cookieHeader === 'string') {
+      const match = cookieHeader.match(/(?:^|;\s*)refresh_token=([^;]+)/);
+      if (match) return decodeURIComponent(match[1]).trim();
+    }
+    return typeof body?.refreshTokenPlain === 'string'
+      ? body.refreshTokenPlain.trim()
+      : '';
+  }
+
+  private setAuthCookies(
+    res: Response,
+    accessToken: string,
+    refreshToken: string,
+  ): void {
+    const secure = process.env.NODE_ENV === 'production';
+    res.cookie('access_token', accessToken, {
+      httpOnly: true,
+      secure,
+      sameSite: 'lax',
+      path: '/',
+      maxAge: 15 * 60 * 1000,
+    });
+    res.cookie('refresh_token', refreshToken, {
+      httpOnly: true,
+      secure,
+      sameSite: 'lax',
+      path: '/',
+      maxAge: 30 * 24 * 60 * 60 * 1000,
+    });
   }
 }
