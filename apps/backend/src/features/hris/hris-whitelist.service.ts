@@ -7,6 +7,25 @@ import { HrisService } from './hris.service';
 export const HR_MANAGER_PATTERN =
   /\b(hr|hrd|human\s*resource|manager|manajer|direktur|director|owner|ceo|cfo|cto|coo)\b/i;
 
+/**
+ * Penentuan hak akses HR/Manajemen: utamakan flag eksplisit `is_hr`/`is_admin` dari HRIS bila
+ * diberikan; jika tidak ada, cocokkan HANYA terhadap jabatan (`position`), jangan nama departemen
+ * (staf/magang di departemen HRD tidak boleh otomatis mendapat data perusahaan).
+ */
+export function isHrOrManagerRole(data: {
+  is_hr?: unknown;
+  is_admin?: unknown;
+  position?: unknown;
+}): boolean {
+  if (typeof data?.is_hr === 'boolean') {
+    return Boolean(data.is_hr || data.is_admin === true);
+  }
+  if (data?.is_admin === true) {
+    return true;
+  }
+  return HR_MANAGER_PATTERN.test(String(data?.position || '').trim());
+}
+
 export function normalizeAssistantPhone(raw: string): string {
   const trimmed = String(raw || '').trim();
   if (!trimmed || /@lid$/i.test(trimmed)) return '';
@@ -65,7 +84,7 @@ export class HrisWhitelistService {
   private toDto(row: any): WhitelistItemDto {
     const department = row.department || 'Operasional';
     const position = row.position || 'Staf';
-    const isHrOrManager = HR_MANAGER_PATTERN.test(position) || HR_MANAGER_PATTERN.test(department);
+    const isHrOrManager = isHrOrManagerRole({ position });
     const lastActive = row.lastActiveAt
       ? new Date(row.lastActiveAt).toLocaleString('id-ID', {
           day: '2-digit',
@@ -208,21 +227,45 @@ export class HrisWhitelistService {
     }
 
     const startedAt = Date.now();
-    const hrisRes = await this.hrisService.getEmployeesList(tenantId);
-    if (hrisRes?.success === false) {
+    const firstRes = await this.hrisService.getEmployeesList(tenantId);
+    if (firstRes?.success === false) {
       throw new BadRequestException(
-        hrisRes.message || 'Gagal mengambil daftar karyawan dari server HRIS.',
+        firstRes.message || 'Gagal mengambil daftar karyawan dari server HRIS.',
       );
     }
-    const rawList: any[] = hrisRes?.data?.data || hrisRes?.data || [];
-    const employees = Array.isArray(rawList) ? rawList : [];
+
+    const employees: any[] = [];
+    const extractList = (res: any) => {
+      const raw = res?.data?.data || res?.data || [];
+      if (Array.isArray(raw)) employees.push(...raw);
+    };
+    extractList(firstRes);
+
+    const lastPage = Math.min(Math.max(Number(firstRes?.pagination?.last_page || 1), 1), 100);
+    const perPage = Number(firstRes?.pagination?.per_page || 0) || undefined;
+    for (let page = 2; page <= lastPage; page++) {
+      const pageRes = await this.hrisService.getEmployeesList(tenantId, page, perPage);
+      if (pageRes?.success === false) {
+        throw new BadRequestException(
+          pageRes.message || `Gagal mengambil daftar karyawan halaman ${page} dari server HRIS.`,
+        );
+      }
+      extractList(pageRes);
+    }
 
     let syncedCount = 0;
+    const seenPhones = new Set<string>();
     const activePhones: string[] = [];
     for (const emp of employees) {
       const phone = this.normalizePhone(emp?.phone || emp?.no_hp || '');
       const name = String(emp?.name || emp?.nama_karyawan || '').trim();
       if (!phone || phone.length < 9 || phone.length > 20 || !name) continue;
+      if (seenPhones.has(phone)) {
+        this.logger.warn(
+          `[HrisWhitelist] Nomor HP duplikat di daftar HRIS tenant=${tenantId} phone=${phone} nik=${emp?.nik || '-'}`,
+        );
+      }
+      seenPhones.add(phone);
 
       const nik = emp?.nik ? String(emp.nik).trim() : null;
       const department = String(emp?.department || emp?.departemen || 'Operasional').trim();
@@ -265,7 +308,7 @@ export class HrisWhitelistService {
         : { count: 0 };
 
     this.logger.log(
-      `[HrisWhitelist] Sync HRIS tenant=${tenantId} hrisOk=${hrisRes?.success !== false} fetched=${employees.length} synced=${syncedCount} deactivated=${deactivated.count} (${Date.now() - startedAt}ms)`,
+      `[HrisWhitelist] Sync HRIS tenant=${tenantId} hrisOk=${firstRes?.success !== false} pages=${lastPage} fetched=${employees.length} synced=${syncedCount} deactivated=${deactivated.count} (${Date.now() - startedAt}ms)`,
     );
     const listData = await this.list(tenantId);
     return { ...listData, syncedCount };

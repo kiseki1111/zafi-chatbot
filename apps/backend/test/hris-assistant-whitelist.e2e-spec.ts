@@ -62,6 +62,20 @@ describe('HRIS Assistant & Whitelist (E2E)', () => {
         if (target) Object.assign(target, data);
         return target;
       }),
+      updateMany: jest.fn(async ({ where, data }: any) => {
+        let count = 0;
+        for (const r of rows) {
+          if (
+            r.tenantId === where.tenantId &&
+            (where.enabled === undefined || r.enabled === where.enabled) &&
+            (!where.phone?.notIn || !where.phone.notIn.includes(r.phone))
+          ) {
+            Object.assign(r, data);
+            count++;
+          }
+        }
+        return { count };
+      }),
       delete: jest.fn(async ({ where }: any) => {
         const idx = rows.findIndex((r) => r.id === where.id);
         if (idx >= 0) rows.splice(idx, 1);

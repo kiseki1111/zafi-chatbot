@@ -213,6 +213,7 @@ export class HrisService {
       );
       return {
         success: false,
+        ...(status === 409 ? { conflict: true } : {}),
         ...(unreachable ? { unreachable: true } : {}),
         ...extraOnError,
         message: err.response?.data?.message || err.message,
@@ -263,8 +264,12 @@ export class HrisService {
     }
   }
 
-  getEmployeesList(tenantId: string | null) {
-    return this.getFromHris(tenantId, false, '/karyawan/list', undefined, { data: [] });
+  getEmployeesList(tenantId: string | null, page?: number, perPage?: number) {
+    const params =
+      page || perPage
+        ? { ...(page ? { page } : {}), ...(perPage ? { per_page: perPage } : {}) }
+        : undefined;
+    return this.getFromHris(tenantId, false, '/karyawan/list', params, { data: [] });
   }
 
   lookupKaryawan(tenantId: string | null, phone?: string, nik?: string) {
@@ -295,13 +300,29 @@ export class HrisService {
     );
   }
 
-  // ponytail: endpoints integrasi konsol / hub HRD (daily, monthly, requests, employees)
-  getDailyAttendance(tenantId: string | null, date?: string) {
-    return this.getFromHris(tenantId, true, '/attendance/daily', date ? { date } : {});
+  private async includePersonalNames(tenantId: string | null): Promise<boolean> {
+    if (!tenantId || typeof this.prisma?.tenant?.findUnique !== 'function') {
+      return false;
+    }
+    const tenant = await this.prisma.tenant
+      .findUnique({ where: { id: tenantId }, select: { metadata: true } })
+      .catch(() => null);
+    const meta = (tenant?.metadata as Record<string, any> | null) || null;
+    return meta?.assistantPersonalData === true;
   }
 
-  getPendingRequests(tenantId: string | null) {
-    return this.getFromHris(tenantId, true, '/requests');
+  // ponytail: endpoints integrasi konsol / hub HRD (daily, monthly, requests, employees)
+  async getDailyAttendance(tenantId: string | null, date?: string) {
+    const names = await this.includePersonalNames(tenantId);
+    const params: Record<string, any> = {};
+    if (date) params.date = date;
+    if (names) params.names = '1';
+    return this.getFromHris(tenantId, true, '/attendance/daily', params);
+  }
+
+  async getPendingRequests(tenantId: string | null) {
+    const names = await this.includePersonalNames(tenantId);
+    return this.getFromHris(tenantId, true, '/requests', names ? { names: '1' } : undefined);
   }
 
   /** Log audit platform ZAF (bukan data HRIS pelanggan) -- dijaga superadmin-only di controller. */
@@ -318,7 +339,8 @@ export class HrisService {
     }
   }
 
-  getEmployeesSummary(tenantId: string | null) {
-    return this.getFromHris(tenantId, true, '/employees');
+  async getEmployeesSummary(tenantId: string | null) {
+    const names = await this.includePersonalNames(tenantId);
+    return this.getFromHris(tenantId, true, '/employees', names ? { names: '1' } : undefined);
   }
 }

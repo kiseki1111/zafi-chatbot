@@ -436,4 +436,96 @@ describe('HrisAssistantService (Per-Tenant AI Asisten HRD - Opsi B)', () => {
       );
     });
   });
+
+  describe('Security & Quota hardening', () => {
+    it('staf biasa di departemen HRD tanpa posisi manajerial tidak diberi HR tools', async () => {
+      mockHrisService.lookupKaryawan.mockResolvedValueOnce({
+        success: true,
+        data: {
+          nik: 'STF-HR-1',
+          name: 'Dina Magang',
+          position: 'Staf Administrasi',
+          department: 'HRD',
+        },
+      });
+      mockOpenAI.chat.completions.create.mockResolvedValueOnce({
+        choices: [{ message: { role: 'assistant', content: 'Data HR khusus manajer.' } }],
+      });
+
+      const res = await service.handleMessage('tenant-a', '62812345@c.us', 'rekap absensi seluruh karyawan');
+      expect(res.handled).toBe(true);
+      expect(res.employee?.isHrOrManager).toBe(false);
+      const passedTools = mockOpenAI.chat.completions.create.mock.calls[0][0].tools;
+      expect(passedTools.map((t: any) => t.function.name)).toEqual([
+        'cek_sisa_cuti',
+        'cek_presensi_saya',
+        'cek_slip_gaji_saya',
+      ]);
+    });
+
+    it('flag eksplisit is_hr=true dari HRIS memberi akses HR tools walau posisi Staf', async () => {
+      mockHrisService.lookupKaryawan.mockResolvedValueOnce({
+        success: true,
+        data: {
+          nik: 'ADM-01',
+          name: 'Admin Web',
+          position: 'Staf',
+          department: 'Operasional',
+          is_hr: true,
+        },
+      });
+      mockOpenAI.chat.completions.create.mockResolvedValueOnce({
+        choices: [{ message: { role: 'assistant', content: 'Siap.' } }],
+      });
+
+      const res = await service.handleMessage('tenant-a', '62812345@c.us', 'halo');
+      expect(res.employee?.isHrOrManager).toBe(true);
+    });
+
+    it('memblokir permintaan jika kuota harian Asisten HRD tenant habis', async () => {
+      const mockPrismaQuota = {
+        tenant: {
+          findUnique: jest.fn().mockResolvedValue({
+            id: 'tenant-q',
+            metadata: { assistantDailyQuota: 5 },
+          }),
+        },
+        hrisAssistantContact: {
+          findFirst: jest.fn().mockResolvedValue({
+            id: 'wl-q',
+            tenantId: 'tenant-q',
+            phone: '628111111111',
+            name: 'Budi',
+            nik: 'NIK-Q1',
+            enabled: true,
+          }),
+          update: jest.fn().mockResolvedValue({}),
+        },
+        hrisAssistantMessage: {
+          create: jest.fn().mockResolvedValue({ id: 'm-q', createdAt: new Date() }),
+          count: jest.fn().mockResolvedValue(5),
+        },
+      };
+      const moduleRef = await Test.createTestingModule({
+        providers: [
+          HrisAssistantService,
+          { provide: HrisService, useValue: mockHrisService },
+          { provide: OPENAI_CLIENT, useValue: mockOpenAI },
+          { provide: OPENAI_MODEL, useValue: 'gpt-4o-mini' },
+          { provide: PrismaService, useValue: mockPrismaQuota },
+        ],
+      }).compile();
+      const quotaService = moduleRef.get<HrisAssistantService>(HrisAssistantService);
+
+      mockHrisService.lookupKaryawan.mockResolvedValueOnce({
+        success: true,
+        data: { nik: 'NIK-Q1', name: 'Budi', position: 'Staf', department: 'IT' },
+      });
+
+      const res = await quotaService.handleMessage('tenant-q', '628111111111@c.us', 'cek cuti');
+      expect(res.handled).toBe(true);
+      expect(res.reply).toContain('Kuota harian Asisten HRD (5 balasan/hari)');
+      expect(mockOpenAI.chat.completions.create).not.toHaveBeenCalled();
+    });
+  });
 });

@@ -198,4 +198,55 @@ describe('HrisWhitelistService', () => {
     mockPrisma.hrisAssistantContact.findFirst.mockResolvedValueOnce(null);
     await expect(service.remove('tenant-b', 'wl-1')).rejects.toThrow(NotFoundException);
   });
+
+  it('staf non-manajer di departemen HRD tidak otomatis diberi isHrOrManager=true', async () => {
+    mockPrisma.hrisAssistantContact.findMany.mockResolvedValueOnce([
+      {
+        id: 'wl-hr-staff',
+        tenantId: 'tenant-a',
+        phone: '6281234500001',
+        name: 'Staf Admin HR',
+        nik: 'HRSTF01',
+        department: 'HRD',
+        position: 'Staf Administrasi',
+        isRegisteredOnWa: true,
+        enabled: true,
+        lastActiveAt: null,
+        createdAt: new Date('2026-11-30T00:00:00Z'),
+      },
+    ]);
+
+    const res = await service.list('tenant-a');
+    expect(res.items[0].isHrOrManager).toBe(false);
+  });
+
+  it('syncFromHris() mengambil seluruh halaman pagination agar karyawan halaman > 1 tidak ikut ter-nonaktifkan', async () => {
+    mockHrisService.getEmployeesList
+      .mockResolvedValueOnce({
+        success: true,
+        data: [{ nik: '1', name: 'Page 1 Emp', phone: '081111111111', department: 'IT', position: 'Staf' }],
+        pagination: { page: 1, per_page: 1, total: 2, last_page: 2 },
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        data: [{ nik: '2', name: 'Page 2 Emp', phone: '082222222222', department: 'IT', position: 'Staf' }],
+        pagination: { page: 2, per_page: 1, total: 2, last_page: 2 },
+      });
+    mockPrisma.hrisAssistantContact.upsert.mockResolvedValue({});
+    mockPrisma.hrisAssistantContact.findMany.mockResolvedValueOnce([]);
+
+    const res = await service.syncFromHris('tenant-a');
+    expect(mockHrisService.getEmployeesList).toHaveBeenCalledTimes(2);
+    expect(mockHrisService.getEmployeesList).toHaveBeenNthCalledWith(1, 'tenant-a');
+    expect(mockHrisService.getEmployeesList).toHaveBeenNthCalledWith(2, 'tenant-a', 2, 1);
+    expect(res.syncedCount).toBe(2);
+    expect(mockPrisma.hrisAssistantContact.updateMany).toHaveBeenCalledWith({
+      where: {
+        tenantId: 'tenant-a',
+        enabled: true,
+        phone: { notIn: ['6281111111111', '6282222222222'] },
+      },
+      data: { enabled: false },
+    });
+  });
 });

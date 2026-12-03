@@ -46,6 +46,11 @@ export class WahaController
   private cliOutputQueue: any[] = [];
 
   onApplicationShutdown() {
+    if (this.assistantDebounceMap.size > 0) {
+      this.logger.warn(
+        `[WahaController] Shutdown membatalkan ${this.assistantDebounceMap.size} buffer debounce Asisten HRD yang belum terkirim.`,
+      );
+    }
     for (const entry of this.assistantDebounceMap.values()) {
       clearTimeout(entry.timer);
     }

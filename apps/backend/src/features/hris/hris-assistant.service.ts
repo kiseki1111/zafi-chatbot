@@ -6,7 +6,7 @@ import { OPENAI_CLIENT, OPENAI_MODEL } from '../../core/openai/openai.module';
 import { PrismaService } from '../../core/prisma/prisma.service';
 import { isTrialExpired } from '../web-dashboard/tenant/tenant.service';
 import { HrisService } from './hris.service';
-import { HR_MANAGER_PATTERN, normalizeAssistantPhone } from './hris-whitelist.service';
+import { isHrOrManagerRole, normalizeAssistantPhone } from './hris-whitelist.service';
 
 export interface HrisAssistantToolCall {
   name: string;
@@ -70,6 +70,7 @@ const MEMORY_TTL_MS = 30 * 60 * 1000;
 const MEMORY_MAX_MESSAGES = 6;
 const MEMORY_MAX_ENTRIES = 500;
 const MAX_TOOL_ROUNDS = 4;
+const DEFAULT_DAILY_QUOTA = 200;
 
 /**
  * Asisten HRD per-tenant (Arsitektur Opsi B: AI di Chatbot, HRIS hanya menyediakan endpoint).
@@ -325,15 +326,23 @@ export class HrisAssistantService {
     // ponytail: webhook WA tidak lewat JwtAuthGuard (yang biasanya menolak hasSubscription:false),
     // jadi tenant trial yang sudah habis tetap bisa pakai Asisten HRD gratis lewat WhatsApp selamanya
     // kalau tidak dicek di sini juga. Sama persis pengecekan trial di auth.service.ts login().
+    let tenantMeta: Record<string, any> | null = null;
     if (this.prisma?.tenant) {
       const tenant = await this.prisma.tenant
         .findUnique({ where: { id: tenantId } })
         .catch(() => null);
+      tenantMeta = (tenant?.metadata as Record<string, any> | null) || null;
       if (isTrialExpired(tenant?.metadata)) {
         return {
           handled: true,
           reply:
             'Masa trial 14 hari perusahaan Anda telah berakhir. Hubungi tim ZAF untuk memperpanjang atau upgrade ke paket berbayar.',
+        };
+      }
+      if (tenantMeta?.assistantEnabled === false) {
+        return {
+          handled: true,
+          reply: 'Layanan Asisten HRD untuk perusahaan Anda sedang dinonaktifkan.',
         };
       }
     }
@@ -399,6 +408,15 @@ export class HrisAssistantService {
     const lookupMs = Date.now() - lookupStart;
     if (!lookup?.success || !lookup?.data) {
       const msg = String(lookup?.message || '');
+      if (lookup?.conflict) {
+        this.logger.warn(
+          `[HrisAssistant] Konflik nomor HP ganda di HRIS tenant=${tenantId} phone=${phone} (${lookupMs}ms)`,
+        );
+        return {
+          handled: true,
+          reply: 'Nomor WhatsApp Anda tercatat ganda pada lebih dari satu karyawan di HRIS. Mohon hubungi HRD untuk merapikan data nomor HP karyawan.',
+        };
+      }
       if (lookup?.unreachable) {
         this.logger.warn(
           `[HrisAssistant] Lookup HRIS/Console unreachable tenant=${tenantId} phone=${phone} err="${msg}" (${lookupMs}ms)`,
@@ -482,6 +500,42 @@ export class HrisAssistantService {
         userMessageId,
         botMessageId,
       };
+    }
+
+    const configuredQuota = tenantMeta?.assistantDailyQuota;
+    const dailyQuota =
+      configuredQuota !== undefined && Number.isFinite(Number(configuredQuota))
+        ? Math.max(0, Number(configuredQuota))
+        : DEFAULT_DAILY_QUOTA;
+    if (dailyQuota > 0 && typeof this.prisma?.hrisAssistantMessage?.count === 'function') {
+      const wibOffsetMs = 7 * 60 * 60 * 1000;
+      const wibNow = new Date(Date.now() + wibOffsetMs);
+      const startOfDayWib = new Date(
+        Date.UTC(wibNow.getUTCFullYear(), wibNow.getUTCMonth(), wibNow.getUTCDate()) - wibOffsetMs,
+      );
+      const usedToday = await this.prisma.hrisAssistantMessage
+        .count({
+          where: {
+            tenantId,
+            sender: 'bot',
+            createdAt: { gte: startOfDayWib },
+          },
+        })
+        .catch(() => 0);
+      if (usedToday >= dailyQuota) {
+        this.logger.warn(
+          `[HrisAssistant] Kuota harian tercapai tenant=${tenantId} used=${usedToday}/${dailyQuota}`,
+        );
+        const quotaReply = `Kuota harian Asisten HRD (${dailyQuota} balasan/hari) sudah habis. Silakan lanjutkan besok.`;
+        const botMessageId = await this.persistAndEmit(tenantId, phone, 'bot', quotaReply, source);
+        return {
+          handled: true,
+          reply: quotaReply,
+          employee,
+          userMessageId,
+          botMessageId,
+        };
+      }
     }
 
     const history = this.getHistory(memKey);
@@ -609,12 +663,11 @@ export class HrisAssistantService {
     const name = String(data.name || data.nama_karyawan || data.nama || 'Rekan Kerja').trim();
     const department = String(data.department || data.departemen || '').trim();
     const position = String(data.position || data.jabatan || data.role || '').trim();
-    const isHrOrManager = Boolean(
-      data.is_hr ||
-        data.is_admin ||
-        HR_MANAGER_PATTERN.test(position) ||
-        HR_MANAGER_PATTERN.test(department),
-    );
+    const isHrOrManager = isHrOrManagerRole({
+      is_hr: data.is_hr,
+      is_admin: data.is_admin,
+      position,
+    });
     return { nik, name, department, position, isHrOrManager };
   }
 
