@@ -17,6 +17,13 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
   ShieldCheck,
   Search,
   Plus,
@@ -36,6 +43,18 @@ import {
 import { toast } from "sonner";
 import { useAppStore } from "@/lib/app-store";
 import { useAuthStore } from "@/lib/auth-store";
+
+const POSITION_PRESETS = [
+  { value: "Staf", label: "Staf (Akses Pribadi)" },
+  { value: "Leader", label: "Leader (Akses Pribadi)" },
+  { value: "HRD", label: "HRD (Akses HR/Manajemen)" },
+  { value: "HR Manager", label: "HR Manager (Akses HR/Manajemen)" },
+  { value: "Manager", label: "Manager (Akses HR/Manajemen)" },
+  { value: "Direktur", label: "Direktur (Akses HR/Manajemen)" },
+  { value: "Owner", label: "Owner (Akses HR/Manajemen)" },
+] as const;
+
+const CUSTOM_POSITION_VALUE = "__custom__";
 
 interface WhitelistItem {
   id: string;
@@ -121,6 +140,7 @@ export function WaWhitelistPage() {
     position: "",
     note: "",
   });
+  const [isCustomPosition, setIsCustomPosition] = useState(false);
 
   // Modal Edit Note State
   const [editingNoteItem, setEditingNoteItem] = useState<WhitelistItem | null>(null);
@@ -297,6 +317,7 @@ export function WaWhitelistPage() {
         position: "",
         note: "",
       });
+      setIsCustomPosition(false);
       setModalWaStatus(null);
       toast.success(`+${clean} (${addForm.name}) berhasil disimpan ke whitelist!`);
     } catch {
@@ -717,13 +738,44 @@ export function WaWhitelistPage() {
 
               <div className="space-y-1.5">
                 <Label className="text-xs">Jabatan</Label>
-                <Input
-                  placeholder="Contoh: HRD Manager, Senior Accountant, Staff IT"
-                  value={addForm.position}
-                  onChange={(e) => setAddForm({ ...addForm, position: e.target.value })}
-                  className="text-xs"
-                  required
-                />
+                <Select
+                  value={isCustomPosition ? CUSTOM_POSITION_VALUE : addForm.position}
+                  onValueChange={(val) => {
+                    if (val === CUSTOM_POSITION_VALUE) {
+                      setIsCustomPosition(true);
+                      setAddForm({ ...addForm, position: "" });
+                    } else {
+                      setIsCustomPosition(false);
+                      setAddForm({ ...addForm, position: val });
+                    }
+                  }}
+                >
+                  <SelectTrigger className="w-full text-xs">
+                    <SelectValue placeholder="Pilih jabatan..." />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {POSITION_PRESETS.map((preset) => (
+                      <SelectItem key={preset.value} value={preset.value} className="text-xs">
+                        {preset.label}
+                      </SelectItem>
+                    ))}
+                    <SelectItem value={CUSTOM_POSITION_VALUE} className="text-xs">
+                      Lainnya (isi manual)
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+                {isCustomPosition && (
+                  <Input
+                    placeholder="Contoh: Senior Accountant, Staff IT"
+                    value={addForm.position}
+                    onChange={(e) => setAddForm({ ...addForm, position: e.target.value })}
+                    className="text-xs mt-1.5"
+                    required
+                  />
+                )}
+                <p className="text-[11px] text-muted-foreground">
+                  Hak akses HR/Manajemen pada Asisten WA tetap mengikuti jabatan karyawan di HRIS.
+                </p>
               </div>
 
               <div className="space-y-1.5">
