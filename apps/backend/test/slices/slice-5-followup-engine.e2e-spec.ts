@@ -27,7 +27,7 @@ describe('Potongan 5: Automated Follow-Up Engine (Boundary & Anti-Duplicate Test
     sub: 'manager-followup',
     email: 'manager@tenant.com',
     roles: ['manager'],
-    tenantId: 'tenant-flw-1',
+    tenantId: 'tenant-flw-1' as string | null,
   };
 
   const mockWaha = {
@@ -78,6 +78,12 @@ describe('Potongan 5: Automated Follow-Up Engine (Boundary & Anti-Duplicate Test
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockUser.roles = ['manager'];
+    mockUser.tenantId = 'tenant-flw-1';
+    context.mockPrisma.tenant.findUnique.mockResolvedValue({
+      id: 'tenant-flw-1',
+      metadata: { plan: 'silver' },
+    });
   });
 
   describe('1. Batas Konfigurasi & Parameter Jadwal', () => {
@@ -168,6 +174,25 @@ describe('Potongan 5: Automated Follow-Up Engine (Boundary & Anti-Duplicate Test
   });
 
   describe('3. Batas Eksekusi Trigger & Ketahanan Jaringan WAHA', () => {
+    it('Superadmin tidak dapat membaca atau menjalankan fitur follow-up otomatis (403)', async () => {
+      mockUser.roles = ['superadmin'];
+      mockUser.tenantId = null;
+
+      await request(app.getHttpServer())
+        .get('/api/v1/followup/config')
+        .expect(403);
+
+      await request(app.getHttpServer())
+        .post('/api/v1/followup/trigger')
+        .send({})
+        .expect(403);
+
+      expect(context.mockPrisma.followUpConfig.findFirst).not.toHaveBeenCalled();
+      expect(context.mockPrisma.followUpConfig.findUnique).not.toHaveBeenCalled();
+      expect(context.mockPrisma.conversation.findMany).not.toHaveBeenCalled();
+      expect(mockWaha.sendMessage).not.toHaveBeenCalled();
+    });
+
     it('Trigger saat konfigurasi mati menghasilkan processed: 0 tanpa mengirim chat (201)', async () => {
       context.mockPrisma.followUpConfig.findUnique.mockResolvedValue({
         isEnabled: false,

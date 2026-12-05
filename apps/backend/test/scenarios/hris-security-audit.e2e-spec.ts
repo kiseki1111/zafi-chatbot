@@ -64,6 +64,10 @@ describe('Security Suite: Audit HRIS (akses tanpa token & lintas role)', () => {
     context = await createTestApp({
       imports: [AuthModule, HrisModule],
     });
+    context.mockPrisma.tenant.findUnique.mockResolvedValue({
+      id: 'tenant-hris-test',
+      metadata: {},
+    });
     app = context.app;
   });
 

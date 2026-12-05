@@ -69,6 +69,7 @@ describe('Potongan 2: Bot WhatsApp & Human Takeover (Boundary & Lifecycle Test)'
         id: 'conv-1',
         mode: 'bot',
         contact: { phone: '628123456789' },
+        whatsappInstance: { tenantId: 'tenant-1' },
       });
       context.mockPrisma.conversation.update.mockResolvedValue({
         id: 'conv-1',
@@ -101,6 +102,7 @@ describe('Potongan 2: Bot WhatsApp & Human Takeover (Boundary & Lifecycle Test)'
       context.mockPrisma.conversation.findUnique.mockResolvedValue({
         id: 'conv-1',
         mode: 'human',
+        whatsappInstance: { tenantId: 'tenant-1' },
       });
       context.mockPrisma.conversation.update.mockResolvedValue({
         id: 'conv-1',

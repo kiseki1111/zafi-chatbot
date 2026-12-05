@@ -1,0 +1,10 @@
+# Overlay for e2e-ecosystem/docker-compose.ecosystem.yml.
+# It runs the Chatbot production image and security behavior against isolated E2E data.
+services:
+  toxiproxy:
+    ports: !reset []
+
+  chatbot-backend:
+    environment:
+      NODE_ENV: production
+      CORS_ORIGIN: http://localhost:27331

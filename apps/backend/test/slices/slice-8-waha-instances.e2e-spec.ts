@@ -27,6 +27,7 @@ describe('Slice-8: WAHA Instance Management (Create, Lifecycle, Delete, Security
     getSession: jest.fn(),
     getQrCode: jest.fn(),
     sendMessage: jest.fn(),
+    deleteSession: jest.fn().mockResolvedValue({}),
   };
 
   const mockQueue = { enqueue: jest.fn() };
@@ -98,12 +99,14 @@ describe('Slice-8: WAHA Instance Management (Create, Lifecycle, Delete, Security
 
       const res = await request(app.getHttpServer())
         .post('/api/v1/waha/instances')
-        .send({ name: 'toko baru' }) // spasi → akan diubah ke 'toko-baru'
+        .send({
+          name: 'toko baru',
+          webhookUrl: 'https://customer-callback.example.invalid',
+        })
         .expect(201);
 
       expect(mockWaha.startSession).toHaveBeenCalledWith(
         'toko-baru',
-        expect.any(Array),
         undefined,
         'tenant-wa',
       );
@@ -165,6 +168,7 @@ describe('Slice-8: WAHA Instance Management (Create, Lifecycle, Delete, Security
         .expect(200);
 
       expect(res.body.success).toBe(true);
+      expect(mockWaha.deleteSession).toHaveBeenCalledWith('toko-kopi');
     });
 
     it('Menolak hapus instance milik tenant lain (403)', async () => {

@@ -22,5 +22,8 @@
     "test:waha:real": "node apps/backend/scripts/test-waha-real.js",
     "test:waha:voice": "node tests/manual/test-send-voice-note.js",
     "test:waha:siteplan": "node tests/manual/test-siteplan-delivery.js"
+  },
+  "devDependencies": {
+    "bun": "^1.4.5"
   }
 }

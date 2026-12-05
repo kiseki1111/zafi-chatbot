@@ -4,6 +4,7 @@ import { CsService } from '../../features/agent-cs/cs.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { AlertService } from '../../modules/monitoring/alert.service';
 import { IncomingMessage } from './interfaces/incoming-message.interface';
+import { ConsoleEntitlementService } from './console-entitlement.service';
 
 const DEBOUNCE_MS = 10_000;
 const MAX_RETRY_DURATION_MS = 30 * 60 * 1000;
@@ -20,6 +21,7 @@ describe('OmnichannelQueueService - Aggressive Retry Strategy (100x, 30min max)'
     conversation: {
       findFirst: jest.fn(),
       update: jest.fn(),
+      findMany: jest.fn(),
     },
     tenant: {
       findUnique: jest.fn(),
@@ -33,13 +35,19 @@ describe('OmnichannelQueueService - Aggressive Retry Strategy (100x, 30min max)'
     alertHardFailMessage: jest.fn(),
   };
 
+  const mockConsoleEntitlementService = {
+    chatbotEntitlement: jest.fn(),
+  };
+
   // Advances fake time and flushes microtasks so prisma/LLM promise chains settle
   // between timer ticks (Jest's modern fake timers don't do this automatically).
   async function advance(ms: number) {
     await jest.advanceTimersByTimeAsync(ms);
   }
 
-  function makeMessage(overrides: Partial<IncomingMessage> = {}): IncomingMessage {
+  function makeMessage(
+    overrides: Partial<IncomingMessage> = {},
+  ): IncomingMessage {
     return {
       senderId: '62812345678@c.us',
       text: 'Test message',
@@ -60,6 +68,10 @@ describe('OmnichannelQueueService - Aggressive Retry Strategy (100x, 30min max)'
         { provide: CsService, useValue: mockCsService },
         { provide: PrismaService, useValue: mockPrismaService },
         { provide: AlertService, useValue: mockAlertService },
+        {
+          provide: ConsoleEntitlementService,
+          useValue: mockConsoleEntitlementService,
+        },
       ],
     }).compile();
 
@@ -72,6 +84,13 @@ describe('OmnichannelQueueService - Aggressive Retry Strategy (100x, 30min max)'
       id: 'conv-123',
       whatsappInstance: { tenantId: 'tenant-123' },
     });
+    mockPrismaService.tenant.findUnique.mockResolvedValue({
+      consoleCustomerId: null,
+      metadata: { plan: 'developer' },
+      whatsappInstances: [{ instanceName: 'test-session' }],
+    });
+    mockPrismaService.message.count.mockResolvedValue(0);
+    mockPrismaService.conversation.findMany.mockResolvedValue([]);
   });
 
   afterEach(() => {
@@ -192,6 +211,158 @@ describe('OmnichannelQueueService - Aggressive Retry Strategy (100x, 30min max)'
 
       expect(csService.handleMessage).not.toHaveBeenCalled();
     });
+
+    it('should allow Console-linked SSO tenant without local metadata.plan when Console confirms entitlement', async () => {
+      mockPrismaService.tenant.findUnique.mockResolvedValueOnce({
+        consoleCustomerId: 'cust-sso-1',
+        metadata: { enabledMenus: ['chats'] },
+        whatsappInstances: [{ instanceName: 'test-session' }],
+      });
+      mockConsoleEntitlementService.chatbotEntitlement.mockResolvedValueOnce({
+        allowed: true,
+        limits: { aiResponsesPerMonth: 1000, activeContactsPerMonth: 300 },
+      });
+      mockCsService.handleMessage.mockResolvedValueOnce({
+        text: 'SSO reply',
+        images: [],
+        videos: [],
+      });
+
+      const replyCallback = jest.fn();
+      service.enqueue(makeMessage({ replyCallback }));
+      await advance(DEBOUNCE_MS);
+
+      expect(csService.handleMessage).toHaveBeenCalledTimes(1);
+      expect(
+        mockConsoleEntitlementService.chatbotEntitlement,
+      ).toHaveBeenCalledWith('cust-sso-1');
+      expect(replyCallback).toHaveBeenCalledWith(
+        expect.objectContaining({ text: 'SSO reply' }),
+      );
+    });
+
+    it('should route SSO messages to human mode when Console revokes the subscription', async () => {
+      mockPrismaService.tenant.findUnique.mockResolvedValueOnce({
+        consoleCustomerId: 'cust-sso-1',
+        metadata: { plan: 'developer' },
+        whatsappInstances: [{ instanceName: 'test-session' }],
+      });
+      mockConsoleEntitlementService.chatbotEntitlement.mockResolvedValueOnce({
+        allowed: false,
+        limits: {},
+      });
+
+      service.enqueue(makeMessage());
+      await advance(DEBOUNCE_MS);
+
+      expect(mockCsService.handleMessage).not.toHaveBeenCalled();
+      expect(mockPrismaService.conversation.update).toHaveBeenCalledWith({
+        where: { id: 'conv-123' },
+        data: { mode: 'human' },
+      });
+    });
+
+    it('should fail closed without permanently changing conversation mode when Console is unavailable', async () => {
+      mockPrismaService.tenant.findUnique.mockResolvedValueOnce({
+        consoleCustomerId: 'cust-sso-1',
+        metadata: { plan: 'developer' },
+        whatsappInstances: [{ instanceName: 'test-session' }],
+      });
+      mockConsoleEntitlementService.chatbotEntitlement.mockResolvedValueOnce(
+        null,
+      );
+
+      service.enqueue(makeMessage());
+      await advance(DEBOUNCE_MS);
+
+      expect(mockCsService.handleMessage).not.toHaveBeenCalled();
+      expect(mockPrismaService.conversation.update).not.toHaveBeenCalled();
+    });
+
+    it('should stop SSO AI replies when Console monthly response quota is reached', async () => {
+      mockPrismaService.tenant.findUnique.mockResolvedValueOnce({
+        consoleCustomerId: 'cust-sso-1',
+        metadata: {},
+        whatsappInstances: [{ instanceName: 'test-session' }],
+      });
+      mockConsoleEntitlementService.chatbotEntitlement.mockResolvedValueOnce({
+        allowed: true,
+        limits: { aiResponsesPerMonth: 1, activeContactsPerMonth: 300 },
+      });
+      mockPrismaService.message.count.mockResolvedValueOnce(1);
+
+      service.enqueue(makeMessage());
+      await advance(DEBOUNCE_MS);
+
+      expect(mockPrismaService.message.count).toHaveBeenCalledWith({
+        where: expect.objectContaining({
+          senderType: 'bot',
+          createdAt: { gte: expect.any(Date) },
+        }),
+      });
+      expect(mockCsService.handleMessage).not.toHaveBeenCalled();
+    });
+
+    it('should fail closed when Console returns an incomplete quota contract', async () => {
+      mockPrismaService.tenant.findUnique.mockResolvedValueOnce({
+        consoleCustomerId: 'cust-sso-1',
+        metadata: {},
+        whatsappInstances: [{ instanceName: 'test-session' }],
+      });
+      mockConsoleEntitlementService.chatbotEntitlement.mockResolvedValueOnce({
+        allowed: true,
+        limits: { aiResponsesPerMonth: 1000 },
+      });
+
+      await expect(
+        (service as any).checkTenantQuota('tenant-123'),
+      ).resolves.toBe('unavailable');
+      expect(mockPrismaService.message.count).not.toHaveBeenCalled();
+      expect(mockPrismaService.conversation.findMany).not.toHaveBeenCalled();
+    });
+
+    it('should fail closed when local tenant quota usage cannot be counted', async () => {
+      mockPrismaService.tenant.findUnique.mockResolvedValueOnce({
+        consoleCustomerId: null,
+        metadata: { plan: 'lite' },
+        whatsappInstances: [{ instanceName: 'test-session' }],
+      });
+      mockPrismaService.message.count.mockRejectedValueOnce(
+        new Error('database unavailable'),
+      );
+
+      await expect(
+        (service as any).checkTenantQuota('tenant-123'),
+      ).resolves.toBe('unavailable');
+    });
+
+    it('should count only contacts active this month for Console contact quota', async () => {
+      mockPrismaService.tenant.findUnique.mockResolvedValueOnce({
+        consoleCustomerId: 'cust-sso-1',
+        metadata: {},
+        whatsappInstances: [{ instanceName: 'test-session' }],
+      });
+      mockConsoleEntitlementService.chatbotEntitlement.mockResolvedValueOnce({
+        allowed: true,
+        limits: { aiResponsesPerMonth: 1000, activeContactsPerMonth: 1 },
+      });
+      mockPrismaService.conversation.findMany.mockResolvedValueOnce([
+        { contactId: 'contact-1' },
+        { contactId: 'contact-2' },
+      ]);
+
+      service.enqueue(makeMessage());
+      await advance(DEBOUNCE_MS);
+
+      expect(mockPrismaService.conversation.findMany).toHaveBeenCalledWith({
+        where: expect.objectContaining({
+          lastMessageAt: { gte: expect.any(Date) },
+        }),
+        select: { contactId: true },
+        distinct: ['contactId'],
+      });
+      expect(mockCsService.handleMessage).not.toHaveBeenCalled();
+    });
   });
 
   describe('Anti-Duplication', () => {
@@ -241,7 +412,8 @@ describe('OmnichannelQueueService - Aggressive Retry Strategy (100x, 30min max)'
         () =>
           new Promise((resolve) =>
             setTimeout(
-              () => resolve({ text: 'Delayed response', images: [], videos: [] }),
+              () =>
+                resolve({ text: 'Delayed response', images: [], videos: [] }),
               70_000, // Between 60s and 120s: only valid if the per-attempt timeout is 120s.
             ),
           ),
@@ -270,7 +442,10 @@ describe('OmnichannelQueueService - Aggressive Retry Strategy (100x, 30min max)'
       service.enqueue(makeMessage());
       await advance(DEBOUNCE_MS);
 
-      const taskStartTimes = (service as any).taskStartTimes as Map<string, number>;
+      const taskStartTimes = (service as any).taskStartTimes as Map<
+        string,
+        number
+      >;
       expect(taskStartTimes.size).toBe(0);
     });
 
@@ -280,7 +455,10 @@ describe('OmnichannelQueueService - Aggressive Retry Strategy (100x, 30min max)'
       service.enqueue(makeMessage());
       await advance(DEBOUNCE_MS);
 
-      const taskStartTimes = (service as any).taskStartTimes as Map<string, number>;
+      const taskStartTimes = (service as any).taskStartTimes as Map<
+        string,
+        number
+      >;
       expect(taskStartTimes.size).toBe(1);
     });
   });

@@ -9,6 +9,7 @@ type AuthView = "login" | "register" | "forgot";
 interface AuthState {
   user: User | null;
   isAuthenticated: boolean;
+  isDemoSession: boolean;
   authView: AuthView;
   setAuthView: (v: AuthView) => void;
   login: (email: string, password: string) => Promise<{ ok: boolean; message?: string }>;
@@ -26,6 +27,7 @@ export const useAuthStore = create<AuthState>()(
     (set, get) => ({
       user: null,
       isAuthenticated: false,
+      isDemoSession: false,
       authView: "login",
       setAuthView: (v) => set({ authView: v }),
       login: async (email, password) => {
@@ -53,7 +55,7 @@ export const useAuthStore = create<AuthState>()(
             tenantId: responseData.user.tenantId || null,
             hasSubscription: responseData.user.hasSubscription !== false,
           };
-          set({ user, isAuthenticated: true, authView: "login" });
+          set({ user, isAuthenticated: true, isDemoSession: false, authView: "login" });
           return { ok: true };
         } catch (error) {
           return { ok: false, message: "Terjadi kesalahan jaringan." };
@@ -81,7 +83,7 @@ export const useAuthStore = create<AuthState>()(
           lastLogin: new Date().toISOString().slice(0, 16).replace("T", " "),
           tenantId: role === "superadmin" ? null : "t-123",
         };
-        set({ user, isAuthenticated: true });
+        set({ user, isAuthenticated: true, isDemoSession: true });
       },
 
       loginAsPreset: (preset: "superadmin" | "zafi" | "bus") => {
@@ -120,7 +122,7 @@ export const useAuthStore = create<AuthState>()(
             tenantId: "5d85136d-d79b-4b63-8a80-013a49a8b1c0",
           };
         }
-        set({ user, isAuthenticated: true });
+        set({ user, isAuthenticated: true, isDemoSession: true });
       },
 
       loginAsTenant: (tenantUser: User) => {
@@ -141,7 +143,7 @@ export const useAuthStore = create<AuthState>()(
       },
       logout: () => {
         fetch('/api/v1/auth/logout', { method: 'POST' }).catch(() => {});
-        set({ user: null, isAuthenticated: false, authView: "login" });
+        set({ user: null, isAuthenticated: false, isDemoSession: false, authView: "login" });
       },
     }),
     { name: "umkm-auth" },

@@ -269,6 +269,7 @@ describe('Skenario Rantai Pengguna (Customer to Owner Journey)', () => {
         name: 'Dimas Prakoso',
         status: 'Survey',
       });
+      mockPrisma.auditLog.create.mockResolvedValue({ id: 'lead-audit-1' });
 
       mockAgentShared.callLLM.mockResolvedValue(
         JSON.stringify({

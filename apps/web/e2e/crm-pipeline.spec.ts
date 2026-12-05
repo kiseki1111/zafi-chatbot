@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { mockModuleApi } from './module-fixtures';
 
 test.describe('E2E CRM Pelanggan & Pipeline Leads', () => {
   const MOCK_CONTACTS = [
@@ -27,8 +28,10 @@ test.describe('E2E CRM Pelanggan & Pipeline Leads', () => {
   ];
 
   test.beforeEach(async ({ page }) => {
+    await mockModuleApi(page);
+
     // Mock API contacts & availability
-    await page.route('**/api/v1/contacts*', async (route) => {
+    await page.route(/\/api\/v1\/contacts(\?.*)?$/, async (route) => {
       if (route.request().method() === 'GET') {
         await route.fulfill({
           status: 200,
@@ -86,7 +89,7 @@ test.describe('E2E CRM Pelanggan & Pipeline Leads', () => {
     await crmMenuBtn.click();
 
     // Verifikasi header Pelanggan ter-load
-    await expect(page.locator('h1:has-text("Pelanggan")')).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('heading', { name: 'Pelanggan', exact: true })).toBeVisible({ timeout: 15000 });
   });
 
   test('1. Menampilkan header statistik dan tab filter status prospek', async ({ page }) => {
@@ -111,11 +114,13 @@ test.describe('E2E CRM Pelanggan & Pipeline Leads', () => {
 
     // Di status Survey, kontak Hamdiko harus terlihat
     await expect(page.locator('input[value="Hamdiko Cikal Juliandi"]').first()).toBeVisible();
+    await expect(page.locator('input[value="Ummi Ruhama"]')).toHaveCount(0);
 
     // Kembalikan ke tab "Semua"
     const allTab = page.locator('.overflow-x-auto button:has-text("Semua")').first();
     await allTab.click();
     await expect(allTab).toHaveClass(/bg-emerald-600/);
+    await expect(page.locator('input[value="Ummi Ruhama"]').first()).toBeVisible();
   });
 
   test('3. Kolom pencarian realtime memfilter nama, nomor, atau perumahan', async ({ page }) => {
@@ -128,6 +133,7 @@ test.describe('E2E CRM Pelanggan & Pipeline Leads', () => {
     // Ketik pencarian nama
     await searchInput.fill('Ummi');
     await expect(page.locator('input[value="Ummi Ruhama"]').first()).toBeVisible({ timeout: 5000 });
+    await expect(page.locator('input[value="Hamdiko Cikal Juliandi"]')).toHaveCount(0);
 
     // Kosongkan kembali
     await searchInput.fill('');
@@ -140,7 +146,14 @@ test.describe('E2E CRM Pelanggan & Pipeline Leads', () => {
 
     const addBtn = page.locator('button:has-text("Tambah Pelanggan")').first();
     await expect(addBtn).toBeVisible();
-    await addBtn.click();
+    const [create] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/api/v1/contacts') && response.request().method() === 'POST'),
+      addBtn.click(),
+    ]);
+    expect(create.status()).toBe(201);
+    expect(create.request().postDataJSON()).toMatchObject({
+      name: 'Anonim', status: 'Follow-Up', source: 'CRM', phone: expect.stringMatching(/^08\d{9}$/),
+    });
 
     // Verifikasi row/kartu baru "Anonim" muncul di daftar input
     await expect(page.locator('input[value="Anonim"]').first()).toBeVisible({ timeout: 5000 });
@@ -151,14 +164,16 @@ test.describe('E2E CRM Pelanggan & Pipeline Leads', () => {
     await expect(exportBtn).toBeVisible();
 
     // Siapkan listener event download
-    const downloadPromise = page.waitForEvent('download', { timeout: 5000 }).catch(() => null);
-    await exportBtn.click();
-
-    // Jika browser mengizinkan download dialog otomatis
-    const download = await downloadPromise;
-    if (download) {
-      expect(download.suggestedFilename()).toContain('.csv');
-    }
+    const [download] = await Promise.all([page.waitForEvent('download'), exportBtn.click()]);
+    expect(download.suggestedFilename()).toMatch(/^Data_Pelanggan_.*\.csv$/);
+    expect(await download.failure()).toBeNull();
+    const stream = await download.createReadStream();
+    const chunks = [];
+    for await (const chunk of stream) chunks.push(chunk);
+    const csv = Buffer.concat(chunks).toString('utf8');
+    expect(csv).toContain('Nama Pelanggan,No. WhatsApp,Produk Diminati');
+    expect(csv).toContain('Ummi Ruhama');
+    expect(csv).toContain('Hamdiko Cikal Juliandi');
   });
 
   test('6. Tidak membocorkan katalog produk tenant demo lain ke tenant tanpa katalog sendiri', async ({ page }) => {

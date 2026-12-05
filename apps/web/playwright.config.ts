@@ -1,5 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
 
+const externalBaseUrl = process.env.PLAYWRIGHT_TEST_BASE_URL;
+
 export default defineConfig({
   testDir: './e2e',
   timeout: 30 * 1000,
@@ -7,13 +9,14 @@ export default defineConfig({
     timeout: 5000,
   },
   fullyParallel: true,
+  workers: 1,
   retries: 0,
   reporter: 'list',
   use: {
-    baseURL: process.env.PLAYWRIGHT_TEST_BASE_URL || 'http://localhost:3001',
+    baseURL: externalBaseUrl || 'http://localhost:3001',
     trace: 'on-first-retry',
   },
-  webServer: {
+  webServer: externalBaseUrl ? undefined : {
     command: 'npm run dev',
     url: 'http://localhost:3001',
     reuseExistingServer: true,

@@ -124,12 +124,25 @@ export class AuthService {
       }
       // Ala Google: begitu Console bilang entitled (atau sudah punya tenant untuk customerId yang sama
       // saat mode preview unsubscribed), pakai/buat tenant untuk customerId ini.
-      tenantId = sameConsoleCustomer && existingUser?.tenantId
-        ? existingUser.tenantId
-        : await this.autoProvisionTenant(
-            consoleResult.customerId!,
-            consoleResult.customerName,
-          );
+      if (sameConsoleCustomer && existingUser?.tenantId) {
+        tenantId = existingUser.tenantId;
+        if (isEntitled && consoleResult.customerId) {
+          await this.notifyConsoleTenantLinked(
+            consoleResult.customerId,
+            tenantId,
+          ).catch((err) => {
+            this.logger.warn(
+              `[SSO] notifyConsoleTenantLinked gagal customerId=${consoleResult.customerId} tenantId=${tenantId}: ${err?.code || err?.message || err}`,
+            );
+            return null;
+          });
+        }
+      } else {
+        tenantId = await this.autoProvisionTenant(
+          consoleResult.customerId!,
+          consoleResult.customerName,
+        );
+      }
     }
 
     const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId } });

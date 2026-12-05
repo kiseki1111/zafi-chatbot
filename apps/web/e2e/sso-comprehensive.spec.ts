@@ -1,290 +1,254 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type BrowserContext, type Page } from '@playwright/test';
 
-/**
- * Comprehensive Frontend / UX SSO Scenarios (G-01..G-07, H-01..H-02)
- * Uses deterministic route mocking for /api/v1/auth/login and /api/v1/tenant/{id}/dashboard
- * against the running Next.js app on http://localhost:3001.
- */
+const tenantId = 't-sso-test';
+const dashboardPath = `/api/v1/tenant/${tenantId}/dashboard`;
+const manager = {
+  id: 'u-sso-manager',
+  name: 'Owner Uji',
+  email: 'manager@chatbot.test',
+  roles: ['manager'],
+  tenantId,
+  hasSubscription: true,
+};
+const dashboard = {
+  data: {
+    tenant: { id: tenantId, name: 'Toko Uji', isOnboarded: true, metadata: {} },
+    isGlobalOnboardingDisabled: true,
+  },
+};
+
+async function mockLogin(context: BrowserContext, user: Omit<typeof manager, 'tenantId'> & { tenantId: string | null } = manager) {
+  await context.route('**/api/v1/auth/login', (route) =>
+    route.fulfill({ json: { user } }),
+  );
+}
+
+async function submitLogin(page: Page, email = manager.email) {
+  await page.getByLabel('Email', { exact: true }).fill(email);
+  await page.locator('#password').fill('Password123!');
+  await page.getByRole('button', { name: 'Masuk', exact: true }).click();
+}
+
+async function checkDashboardSession(page: Page) {
+  return page.evaluate(async (url) => (await fetch(url)).status, `${dashboardPath}?testSession=1`);
+}
+
 test.describe('SSO Frontend & UX Comprehensive Scenarios (G-H)', () => {
-  test.beforeEach(async ({ page }) => {
-    await page.addInitScript(() => {
-      localStorage.clear();
-      sessionStorage.clear();
-    });
+  test.beforeEach(async ({ context }) => {
+    for (const path of ['contacts/hot-leads?*', 'waha/instances*', 'waha/instances/db?*', 'knowledge?*']) {
+      await context.route(`**/api/v1/${path}`, (route) => route.fulfill({ json: { data: [] } }));
+    }
+    await context.route(`**${dashboardPath}`, (route) => route.fulfill({ json: dashboard }));
+    await context.route('**/api/v1/platform/stats', (route) => route.fulfill({ json: { data: {
+      totalClients: 0, totalInstances: 0, activeInstances: 0, totalMessages: 0,
+      totalContacts: 0, totalWebhookLogs: 0, totalAiMessages: 0, instancesByStatus: [],
+    } } }));
+    await context.route('**/api/v1/auth/logout', (route) => route.fulfill({ json: {} }));
   });
 
-  test('G-01: hasSubscription=false menampilkan NoSubscriptionModal, dashboard blur, link portal lokal, dan tombol preview', async ({
-    page,
-  }) => {
-    await page.route('**/api/v1/auth/login', async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          accessToken: 'mock-jwt-unsub',
-          refreshToken: 'mock-rt-unsub',
-          user: {
-            id: 'u-unsub-ui',
-            name: 'Owner Belum Langganan',
-            email: 'unsub@toko.test',
-            roles: ['manager'],
-            tenantId: 't-unsub-ui',
-            hasSubscription: false,
-          },
-        }),
-      });
-    });
-
-    await page.route('**/api/v1/tenant/*/dashboard', async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          data: {
-            tenant: { id: 't-unsub-ui', name: 'Toko Unsub', isOnboarded: true, metadata: {} },
-            isGlobalOnboardingDisabled: true,
-          },
-        }),
-      });
-    });
-
+  test('G-01: akun tanpa langganan melihat dialog, tautan Console, dan pratinjau', async ({ page, context }) => {
+    const email = 'unsub@chatbot.test';
+    await mockLogin(context, { ...manager, email, hasSubscription: false });
     await page.goto('/');
-    await page.fill('#email', 'unsub@toko.test');
-    await page.fill('#password', 'Password123!');
-    await page.click('button[type="submit"]');
+    await submitLogin(page, email);
 
-    // Modal muncul & blur aktif
-    const dialog = page.getByRole('dialog');
-    await expect(dialog).toBeVisible({ timeout: 10000 });
-    await expect(dialog).toContainText('Langganan ZAF Chatbot Belum Aktif');
-    await expect(dialog).toContainText('unsub@toko.test');
+    const dialog = page.getByRole('dialog', { name: 'Langganan ZAF Chatbot Belum Aktif' });
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText(email);
+    await expect(dialog.getByRole('link', { name: 'Buka Portal Langganan ZAF Console' }))
+      .toHaveAttribute('href', 'http://localhost:17341/akun/langganan');
+    await expect(page.locator('div.blur-sm.pointer-events-none')).toBeVisible();
 
-    // Portal link mengarah ke Console lokal
-    const portalLink = dialog.locator('a', { hasText: 'Buka Portal Langganan ZAF Console' });
-    await expect(portalLink).toHaveAttribute('href', 'http://localhost:17341/akun/langganan');
-
-    // Wrapper dashboard memiliki blur-sm & pointer-events-none
-    const blurredWrapper = page.locator('div.blur-sm.pointer-events-none');
-    await expect(blurredWrapper).toBeVisible();
-
-    // Tombol Mode Pengujian membuka preview
     await dialog.getByRole('button', { name: /Mode Pengujian: Pratinjau Antarmuka/i }).click();
     await expect(dialog).toBeHidden();
+    await expect(page.locator('div.blur-sm.pointer-events-none')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Dashboard', exact: true }).first()).toBeVisible();
   });
 
-  test('G-02: hasSubscription=true langsung masuk dashboard tanpa NoSubscriptionModal', async ({ page }) => {
-    await page.route('**/api/v1/auth/login', async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          accessToken: 'mock-jwt-sub',
-          refreshToken: 'mock-rt-sub',
-          user: {
-            id: 'u-sub-ui',
-            name: 'Owner Aktif',
-            email: 'active@toko.test',
-            roles: ['manager'],
-            tenantId: 't-sub-ui',
-            hasSubscription: true,
-          },
-        }),
-      });
-    });
-
-    await page.route('**/api/v1/tenant/*/dashboard', async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          data: {
-            tenant: { id: 't-sub-ui', name: 'Toko Aktif', isOnboarded: true, metadata: {} },
-            isGlobalOnboardingDisabled: true,
-          },
-        }),
-      });
-    });
-
+  test('G-02: akun berlangganan masuk langsung ke dashboard', async ({ page, context }) => {
+    await mockLogin(context);
     await page.goto('/');
-    await page.fill('#email', 'active@toko.test');
-    await page.fill('#password', 'Password123!');
-    await page.click('button[type="submit"]');
+    await submitLogin(page);
 
-    await expect(page).toHaveURL(/\?view=overview/, { timeout: 10000 });
-    await expect(page.getByRole('dialog')).toBeHidden();
+    await expect(page).toHaveURL(/\?view=overview$/);
+    await expect(page.getByRole('button', { name: 'Dashboard', exact: true }).first()).toBeVisible();
+    await expect(page.getByRole('dialog', { name: 'Langganan ZAF Chatbot Belum Aktif' })).toBeHidden();
   });
 
-  test('G-03: Pesan error tepat ditampilkan saat login gagal (401 anti-hijack & 403 trial expired)', async ({
-    page,
-  }) => {
-    // 1. Anti-hijack 401
-    await page.route('**/api/v1/auth/login', async (route) => {
-      await route.fulfill({
-        status: 401,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          statusCode: 401,
-          message: 'Email ini sudah dipakai akun chatbot lain. Hubungi tim ZAF.',
-        }),
-      });
+  test('S-01: sesi kedaluwarsa diperbarui sebelum request yang sama diulang', async ({ page, context }) => {
+    const sequence: string[] = [];
+    await mockLogin(context);
+    await page.route('**/api/v1/auth/refresh', (route) => {
+      expect(route.request().method()).toBe('POST');
+      sequence.push('refresh');
+      return route.fulfill({ json: {} });
     });
-
+    await page.route(`**${dashboardPath}?testSession=1`, (route) => {
+      sequence.push('dashboard');
+      return sequence.length === 1
+        ? route.fulfill({ status: 401, json: { message: 'Sesi kedaluwarsa' } })
+        : route.fulfill({ json: dashboard });
+    });
     await page.goto('/');
-    await page.fill('#email', 'conflict@toko.test');
-    await page.fill('#password', 'Password123!');
-    await page.click('button[type="submit"]');
+    await submitLogin(page);
+    await expect(page).toHaveURL(/\?view=overview$/);
 
-    await expect(
-      page.getByText('Email ini sudah dipakai akun chatbot lain. Hubungi tim ZAF.', { exact: true }).first(),
-    ).toBeVisible({
-      timeout: 8000,
-    });
-
-    // 2. Trial expired 403
-    await page.unroute('**/api/v1/auth/login');
-    await page.route('**/api/v1/auth/login', async (route) => {
-      await route.fulfill({
-        status: 403,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          statusCode: 403,
-          message:
-            'Masa trial 14 hari akun Anda telah berakhir. Silakan hubungi tim kami untuk memperpanjang atau upgrade ke paket berbayar.',
-        }),
-      });
-    });
-
-    await page.click('button[type="submit"]');
-    await expect(page.getByText(/Masa trial 14 hari akun Anda telah berakhir/i).first()).toBeVisible({
-      timeout: 8000,
-    });
+    expect(await checkDashboardSession(page)).toBe(200);
+    expect(sequence).toEqual(['dashboard', 'refresh', 'dashboard']);
+    await expect(page.getByRole('button', { name: 'Dashboard', exact: true }).first()).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Masuk ke akun Anda' })).toBeHidden();
   });
 
-  test('G-04 & H-02: Loading state tombol Masuk disabled saat request berjalan & rapid click hanya kirim 1 request', async ({
-    page,
-  }) => {
-    let loginRequestCount = 0;
-    await page.route('**/api/v1/auth/login', async (route) => {
-      loginRequestCount++;
-      await new Promise((r) => setTimeout(r, 600));
-      await route.fulfill({
-        status: 401,
-        contentType: 'application/json',
-        body: JSON.stringify({ message: 'Alamat email atau password keliru.' }),
-      });
+  test('S-02: refresh ditolak dan sesi lokal dibersihkan hingga melewati reload', async ({ page, context }) => {
+    const sequence: string[] = [];
+    await mockLogin(context);
+    await page.route('**/api/v1/auth/refresh', (route) => {
+      sequence.push('refresh');
+      return route.fulfill({ status: 401, json: { message: 'Refresh token tidak valid.' } });
     });
-
+    await page.route(`**${dashboardPath}?testSession=1`, (route) => {
+      sequence.push('dashboard');
+      return route.fulfill({ status: 401, json: { message: 'Sesi kedaluwarsa' } });
+    });
     await page.goto('/');
-    await page.fill('#email', 'slow@toko.test');
-    await page.fill('#password', 'Password123!');
+    await submitLogin(page);
+    await expect(page).toHaveURL(/\?view=overview$/);
 
-    const submitBtn = page.locator('button[type="submit"]');
-    await submitBtn.click();
-    await expect(submitBtn).toBeDisabled();
-
-    // Coba klik lagi saat masih loading (force false -> tidak terkirim karena disabled)
-    await submitBtn.click({ force: true }).catch(() => null);
-    await expect(submitBtn).toBeEnabled({ timeout: 5000 });
-    expect(loginRequestCount).toBe(1);
+    expect(await checkDashboardSession(page)).toBe(401);
+    expect(sequence).toEqual(['dashboard', 'refresh']);
+    await expect(page.getByRole('heading', { name: 'Masuk ke akun Anda' })).toBeVisible();
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('umkm-auth') ?? '{}').state))
+      .toMatchObject({ isAuthenticated: false, user: null });
+    await page.reload({ waitUntil: 'commit' });
+    await expect(page.getByRole('heading', { name: 'Masuk ke akun Anda' })).toBeVisible();
   });
 
-  test('G-05: Role-based redirect view (superadmin -> platform_overview)', async ({ page }) => {
+  test('S-03: gangguan server saat refresh mempertahankan sesi untuk dicoba lagi', async ({ page, context }) => {
+    let refreshRequests = 0;
+    await mockLogin(context);
+    await page.route('**/api/v1/auth/refresh', (route) => {
+      refreshRequests++;
+      return route.fulfill({ status: 503, json: { message: 'Layanan sementara tidak tersedia.' } });
+    });
+    await page.route(`**${dashboardPath}?testSession=1`, (route) =>
+      route.fulfill({ status: 401, json: { message: 'Sesi kedaluwarsa' } }),
+    );
+    await page.goto('/');
+    await submitLogin(page);
+    await expect(page).toHaveURL(/\?view=overview$/);
+
+    expect(await checkDashboardSession(page)).toBe(401);
+    expect(refreshRequests).toBe(1);
+    await expect(page.getByRole('button', { name: 'Dashboard', exact: true }).first()).toBeVisible();
+  });
+
+  test('S-04: 401 setelah refresh berhasil menghentikan percobaan dan menutup sesi', async ({ page, context }) => {
+    const sequence: string[] = [];
+    await mockLogin(context);
+    await page.route('**/api/v1/auth/refresh', (route) => {
+      sequence.push('refresh');
+      return route.fulfill({ json: {} });
+    });
+    await page.route(`**${dashboardPath}?testSession=1`, (route) => {
+      sequence.push('dashboard');
+      return route.fulfill({ status: 401, json: { message: 'Unauthorized' } });
+    });
+    await page.goto('/');
+    await submitLogin(page);
+    await expect(page).toHaveURL(/\?view=overview$/);
+
+    expect(await checkDashboardSession(page)).toBe(401);
+    expect(sequence).toEqual(['dashboard', 'refresh', 'dashboard']);
+    await expect(page.getByRole('heading', { name: 'Masuk ke akun Anda' })).toBeVisible();
+  });
+
+  for (const { status, message } of [
+    { status: 401, message: 'Email ini sudah dipakai akun chatbot lain. Hubungi tim ZAF.' },
+    { status: 403, message: 'Masa trial 14 hari akun Anda telah berakhir. Silakan hubungi tim kami untuk memperpanjang atau upgrade ke paket berbayar.' },
+  ]) {
+    test(`G-03: penolakan login ${status} menampilkan pesan API dan mempertahankan form`, async ({ page }) => {
+      await page.route('**/api/v1/auth/login', (route) => route.fulfill({ status, json: { message } }));
+      await page.goto('/');
+      await submitLogin(page);
+
+      await expect(page.getByText(message, { exact: true })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Masuk ke akun Anda' })).toBeVisible();
+    });
+  }
+
+  test('G-04 & H-02: tombol Masuk nonaktif selama login dan hanya mengirim satu request', async ({ page }) => {
+    let loginRequests = 0;
+    let releaseResponse!: () => void;
+    const responseGate = new Promise<void>((resolve) => { releaseResponse = resolve; });
     await page.route('**/api/v1/auth/login', async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          accessToken: 'mock-jwt-sa',
-          refreshToken: 'mock-rt-sa',
-          user: {
-            id: 'u-sa',
-            name: 'Superadmin',
-            email: 'sa@zafi.id',
-            roles: ['superadmin'],
-            tenantId: null,
-            hasSubscription: true,
-          },
-        }),
-      });
+      loginRequests++;
+      await responseGate;
+      await route.fulfill({ status: 401, json: { message: 'Alamat email atau password keliru.' } });
     });
-
     await page.goto('/');
-    await page.fill('#email', 'sa@zafi.id');
-    await page.fill('#password', 'Password123!');
-    await page.click('button[type="submit"]');
-
-    await expect(page).toHaveURL(/\?view=platform_overview/, { timeout: 10000 });
+    await submitLogin(page);
+    const submit = page.locator('button[type="submit"]');
+    try {
+      await expect(submit).toBeDisabled();
+      await submit.click({ force: true });
+    } finally {
+      releaseResponse();
+    }
+    await expect(page.getByText('Alamat email atau password keliru.', { exact: true })).toBeVisible();
+    await expect(submit).toBeEnabled();
+    expect(loginRequests).toBe(1);
   });
 
-  test('G-06: Service Worker tidak memblokir atau meng-cache POST /api/v1/auth/login', async ({ page }) => {
+  test('G-05: akun superadmin masuk ke Ringkasan Platform', async ({ page, context }) => {
+    const email = 'superadmin@chatbot.test';
+    await mockLogin(context, { ...manager, email, roles: ['superadmin'], tenantId: null });
     await page.goto('/');
-    const swRegistrations = await page.evaluate(async () => {
-      if (!('serviceWorker' in navigator)) return [];
-      const regs = await navigator.serviceWorker.getRegistrations();
-      return regs.map((r) => r.active?.scriptURL || 'pending');
-    });
-    // Di dev mode sw unregister otomatis, di prod sw tidak meng-cache /api/v1/auth/login
-    expect(Array.isArray(swRegistrations)).toBe(true);
+    await submitLogin(page, email);
+
+    await expect(page).toHaveURL(/\?view=platform_overview$/);
+    await expect(page.getByRole('button', { name: 'Kelola Klien' }).first()).toBeVisible();
   });
 
-  test('G-07 & H-01: Multi-tab session konsisten & logout di Tab 1 membersihkan sesi', async ({ context }) => {
-    const page1 = await context.newPage();
-    await page1.route('**/api/v1/auth/login', async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          accessToken: 'mock-jwt-tab',
-          refreshToken: 'mock-rt-tab',
-          user: {
-            id: 'u-tab',
-            name: 'User MultiTab',
-            email: 'tab@toko.test',
-            roles: ['manager'],
-            tenantId: 't-tab',
-            hasSubscription: false,
-          },
-        }),
-      });
+  test('G-06: Service Worker aktif meneruskan setiap POST login', async ({ page }) => {
+    const emails: string[] = [];
+    await page.route('**/api/v1/auth/login', (route) => {
+      expect(route.request().method()).toBe('POST');
+      emails.push(route.request().postDataJSON().email);
+      return route.fulfill({ status: 401, json: { message: `Login ditolak (${emails.length}).` } });
     });
-    await page1.route('**/api/v1/tenant/*/dashboard', async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          data: {
-            tenant: { id: 't-tab', name: 'Toko Tab', isOnboarded: true, metadata: {} },
-            isGlobalOnboardingDisabled: true,
-          },
-        }),
-      });
+    await page.goto('/');
+    await expect(page.getByRole('heading', { name: 'Masuk ke akun Anda' })).toBeVisible();
+    await page.evaluate(async () => {
+      await navigator.serviceWorker.register('/sw.js');
+      await navigator.serviceWorker.ready;
     });
+    await expect.poll(() => page.evaluate(() => navigator.serviceWorker.controller?.scriptURL))
+      .toMatch(/\/sw\.js$/);
 
-    await page1.goto('/');
-    await page1.fill('#email', 'tab@toko.test');
-    await page1.fill('#password', 'Password123!');
-    await page1.click('button[type="submit"]');
-    await expect(page1.getByRole('dialog')).toBeVisible({ timeout: 10000 });
+    for (const [index, email] of ['first@chatbot.test', 'second@chatbot.test'].entries()) {
+      await submitLogin(page, email);
+      await expect(page.getByText(`Login ditolak (${index + 1}).`, { exact: true })).toBeVisible();
+    }
+    expect(emails).toEqual(['first@chatbot.test', 'second@chatbot.test']);
+  });
 
-    // Buka Tab 2 di context yang sama -> localStorage persist sudah terisi
-    const page2 = await context.newPage();
-    await page2.route('**/api/v1/tenant/*/dashboard', async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          data: {
-            tenant: { id: 't-tab', name: 'Toko Tab', isOnboarded: true, metadata: {} },
-            isGlobalOnboardingDisabled: true,
-          },
-        }),
-      });
-    });
-    await page2.goto('/');
-    await expect(page2.getByRole('dialog')).toBeVisible({ timeout: 10000 });
+  test('G-07 & H-01: tab baru membaca sesi dan reload setelah logout kembali ke login', async ({ page, context }) => {
+    await mockLogin(context, { ...manager, hasSubscription: false });
+    await page.goto('/');
+    await submitLogin(page);
+    await expect(page.getByRole('dialog', { name: 'Langganan ZAF Chatbot Belum Aktif' })).toBeVisible();
 
-    // H-01: Logout di Tab 1 -> kembali ke form login
-    await page1.getByRole('button', { name: /Keluar \(Logout\)/i }).click();
-    await expect(page1.locator('#email')).toBeVisible({ timeout: 8000 });
+    const secondTab = await context.newPage();
+    await secondTab.goto('/');
+    await expect(secondTab.getByRole('dialog', { name: 'Langganan ZAF Chatbot Belum Aktif' })).toBeVisible();
+
+    const logout = page.waitForRequest((request) =>
+      new URL(request.url()).pathname === '/api/v1/auth/logout' && request.method() === 'POST',
+    );
+    await page.getByRole('dialog').getByRole('button', { name: /Keluar \(Logout\)/i }).click();
+    await logout;
+    await expect(page.getByRole('heading', { name: 'Masuk ke akun Anda' })).toBeVisible();
+    await secondTab.reload({ waitUntil: 'commit' });
+    await expect(secondTab.getByRole('heading', { name: 'Masuk ke akun Anda' })).toBeVisible();
   });
 });

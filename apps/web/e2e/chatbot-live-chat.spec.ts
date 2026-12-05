@@ -1,14 +1,17 @@
 import { test, expect } from '@playwright/test';
+import { mockModuleApi } from './module-fixtures';
 
 test.describe('E2E Chatbot & Live Chat Operator (Human Takeover)', () => {
   test.beforeEach(async ({ page }) => {
+    await mockModuleApi(page);
+
     // Mock WAHA instance & chats
     await page.route('**/api/v1/waha/instances*', async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify([
-          { id: 'cs-utama', name: 'CS Utama (+62 812-3456-7890)', status: 'working' },
+          { name: 'cs-utama', status: 'WORKING' },
         ]),
       });
     });
@@ -48,31 +51,11 @@ test.describe('E2E Chatbot & Live Chat Operator (Human Takeover)', () => {
       });
     });
 
-    await page.route('**/api/v1/chats/stream*', async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: 'text/event-stream',
-        body: '',
-      });
-    });
+    await page.route('**/api/v1/chats/stream*', (route) => route.fulfill({ status: 204 }));
+    await page.route('**/api/v1/chats/chat-1/read', (route) => route.fulfill({ json: {} }));
 
     await page.route('**/api/v1/chats/*/messages*', async (route) => {
-      if (route.request().method() === 'POST') {
-        const postData = JSON.parse(route.request().postData() || '{}');
-        await route.fulfill({
-          status: 201,
-          contentType: 'application/json',
-          body: JSON.stringify({
-            data: {
-              id: `msg-${Date.now()}`,
-              content: postData.text || 'Halo, ini balasan operator!',
-              senderType: 'agent',
-              status: 'SENT',
-              createdAt: new Date().toISOString(),
-            },
-          }),
-        });
-      } else {
+      if (route.request().method() === 'GET') {
         await route.fulfill({
           status: 200,
           contentType: 'application/json',
@@ -97,6 +80,8 @@ test.describe('E2E Chatbot & Live Chat Operator (Human Takeover)', () => {
             ],
           }),
         });
+      } else {
+        await route.fallback();
       }
     });
 
@@ -155,8 +140,8 @@ test.describe('E2E Chatbot & Live Chat Operator (Human Takeover)', () => {
 
   test('1. Menampilkan daftar kontak percakapan dan memilih obrolan aktif', async ({ page }) => {
     // Verifikasi nama kontak teridentifikasi (Budi Santoso) muncul menggantikan angka
-    const contactItem = page.locator('text=Budi Santoso').first();
-    await expect(contactItem).toBeVisible();
+    const contactItem = page.getByRole('button', { name: /Lead Budi Santoso/ });
+    await contactItem.click();
 
     // Verifikasi timeline obrolan aktif menampilkan pesan dan tombol status bot
     await expect(page.locator('button:has-text("Bot AI"), button:has-text("Mode Manual")').first()).toBeVisible();
@@ -164,7 +149,7 @@ test.describe('E2E Chatbot & Live Chat Operator (Human Takeover)', () => {
   });
 
   test('2. Operator dapat melakukan Human Takeover (berpindah antara Bot AI dan Mode Manual)', async ({ page }) => {
-    await page.route('**/api/v1/chats/*/takeover', async (route) => {
+    await page.route('**/api/v1/chats/chat-1/takeover', async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -172,7 +157,7 @@ test.describe('E2E Chatbot & Live Chat Operator (Human Takeover)', () => {
       });
     });
 
-    await page.route('**/api/v1/chats/*/release', async (route) => {
+    await page.route('**/api/v1/chats/chat-1/release', async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -180,24 +165,27 @@ test.describe('E2E Chatbot & Live Chat Operator (Human Takeover)', () => {
       });
     });
 
-    // Cari tombol takeover toggle di header chat
-    const toggleBtn = page.locator('button:has-text("Bot AI"), button:has-text("Mode Manual")').first();
-    await expect(toggleBtn).toBeVisible();
-
-    const initialText = await toggleBtn.innerText();
-
-    // Klik tombol takeover
-    await toggleBtn.click();
-
-    // Verifikasi teks tombol berubah ke mode sebaliknya
-    if (initialText.includes('Bot AI')) {
-      await expect(page.locator('button:has-text("Mode Manual")').first()).toBeVisible();
-    } else {
-      await expect(page.locator('button:has-text("Bot AI")').first()).toBeVisible();
-    }
+    const botMode = page.getByRole('button', { name: 'Bot AI', exact: true });
+    const manualMode = page.getByRole('button', { name: 'Mode Manual', exact: true });
+    const [takeover] = await Promise.all([
+      page.waitForRequest('**/api/v1/chats/chat-1/takeover'),
+      botMode.click(),
+    ]);
+    expect(takeover.method()).toBe('POST');
+    const [release] = await Promise.all([
+      page.waitForRequest('**/api/v1/chats/chat-1/release'),
+      manualMode.click(),
+    ]);
+    expect(release.method()).toBe('POST');
+    await expect(botMode).toBeVisible();
   });
 
   test('3. Operator dapat mengetik dan mengirim pesan manual ke pelanggan', async ({ page }) => {
+    await page.route('**/api/v1/chats/chat-1/takeover', (route) => route.fulfill({ json: { mode: 'human' } }));
+    await page.route('**/api/v1/chats/chat-1/send', (route) => route.fulfill({ json: { status: 'SENT' } }));
+    await page.getByRole('button', { name: 'Bot AI', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Mode Manual', exact: true })).toBeVisible();
+
     // Cari input pesan
     const msgInput = page.locator('input[placeholder*="Ketik pesan"]');
     await expect(msgInput).toBeVisible();
@@ -210,10 +198,17 @@ test.describe('E2E Chatbot & Live Chat Operator (Human Takeover)', () => {
     // Klik tombol kirim
     const sendBtn = page.locator('button[title="Kirim pesan"]').first();
     await expect(sendBtn).toBeEnabled();
-    await sendBtn.click();
+    const [response] = await Promise.all([
+      page.waitForResponse('**/api/v1/chats/chat-1/send'),
+      sendBtn.click(),
+    ]);
+    expect(response.ok()).toBe(true);
+    expect(response.request().method()).toBe('POST');
+    expect(response.request().postDataJSON()).toEqual({ text: testMessage });
 
     // Input harus kosong kembali setelah terkirim
     await expect(msgInput).toHaveValue('');
+    await expect(page.getByText(testMessage, { exact: true })).toBeVisible();
   });
 
   test('4. Balasan riwayat chat ter-render rapi di timeline', async ({ page }) => {
@@ -224,12 +219,10 @@ test.describe('E2E Chatbot & Live Chat Operator (Human Takeover)', () => {
 
   test('5. Membuka panel detail info kontak dan melihat metadata prospek', async ({ page }) => {
     // Klik tombol info kontak
-    const infoBtn = page.locator('button[aria-label="Info kontak"]').first();
-    if (await infoBtn.isVisible({ timeout: 3000 })) {
-      await infoBtn.click();
-
-      // Verifikasi panel detail kontak terbuka
-      await expect(page.locator('text=Detail Kontak').or(page.locator('text=6281299887711')).first()).toBeVisible();
-    }
+    await page.getByRole('button', { name: 'Info kontak' }).click();
+    const panel = page.getByRole('dialog', { name: 'Detail Kontak' });
+    await expect(panel.getByText('Budi Santoso', { exact: true })).toBeVisible();
+    await expect(panel.getByText('+6281299887711', { exact: true })).toBeVisible();
+    await expect(panel.getByText('Tahap Pipeline')).toBeVisible();
   });
 });

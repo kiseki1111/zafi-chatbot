@@ -153,6 +153,20 @@ cd apps/web
 npx playwright test
 ```
 
+### Local production-profile staging
+
+The isolated `e2e-ecosystem` stack already builds the Chatbot backend and web from the production Dockerfiles, with separate test databases and WAHA/LLM simulators. To run the backend with production security settings too, start that stack with this overlay (from `e2e-ecosystem`):
+
+```bash
+docker compose --env-file .env.ecosystem -f docker-compose.ecosystem.yml -f ../zafi-chatbot/docker-compose.staging.yml up -d --build chatbot-db toxiproxy waha-sim llm-sim console-db console-api console-web chatbot-backend chatbot-web
+```
+
+The staging backend listens at `http://localhost:27330`; the production web image listens at `http://localhost:27331`. Test data stays in the isolated E2E databases. WhatsApp and AI traffic uses the E2E simulators, not production accounts or API keys. Run the live Chatbot browser integration with `PLAYWRIGHT_TEST_BASE_URL=http://localhost:27331` and the Console E2E fixture credentials; set `E2E_LIVE_INTEGRATION=1` for the Console, database, WAHA-simulator, and LLM-simulator flow.
+
+The overlay leaves Toxiproxy available to containers on the test network but does not publish its management port to Windows; the port is not needed by the Chatbot staging tests.
+
+This local staging does not validate VPS routing, Coolify, production DNS/TLS, or real WhatsApp pairing. Those require a separate staging resource and dedicated test credentials.
+
 ---
 
 ## 🚢 Panduan Deployment (Produksi)

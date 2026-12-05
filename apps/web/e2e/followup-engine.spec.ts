@@ -1,20 +1,23 @@
 import { test, expect } from '@playwright/test';
+import { mockModuleApi } from './module-fixtures';
 
 test.describe('E2E Automated Follow-Up Engine', () => {
   test.beforeEach(async ({ page }) => {
+    await mockModuleApi(page);
+
     // Mock API follow-up
+    let config = {
+      isEnabled: true,
+      scheduleTime: '09:00',
+      inactivityHours: 24,
+      followUpPrompt: null,
+    };
     await page.route('**/api/v1/followup/config*', async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          isEnabled: true,
-          scheduleTime: '09:00',
-          inactivityHours: 24,
-          followUpPrompt: null,
-        }),
-      });
+      if (route.request().method() === 'PUT') config = route.request().postDataJSON();
+      await route.fulfill({ json: { data: config } });
     });
+    await page.route('**/api/v1/tenant/clients/*/quota', (route) =>
+      route.fulfill({ json: { data: { plan: 'silver' } } }));
 
     await page.route('**/api/v1/followup/stats*', async (route) => {
       await route.fulfill({
@@ -91,7 +94,7 @@ test.describe('E2E Automated Follow-Up Engine', () => {
     await followupMenuBtn.click();
 
     // Verifikasi modul ter-load
-    await expect(page.locator('h2:has-text("Follow-Up")')).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('heading', { level: 2, name: /Follow-Up/ })).toBeVisible({ timeout: 15000 });
   });
 
   test('1. Menampilkan header, tombol Trigger Sekarang, dan status KPI', async ({ page }) => {
@@ -104,13 +107,21 @@ test.describe('E2E Automated Follow-Up Engine', () => {
   });
 
   test('2. Panel konfigurasi follow-up (jam pengiriman & batas inaktif) dapat diakses', async ({ page }) => {
-    // Cari elemen input jam atau switch
-    const configPanel = page.locator('button[role="switch"]').or(page.locator('input[type="time"]')).or(page.locator('text=Konfigurasi')).first();
-    await expect(configPanel).toBeVisible({ timeout: 5000 });
+    await expect(page.getByRole('switch', { name: 'Follow-Up Otomatis' })).toBeChecked();
+    await expect(page.getByText('Waktu Kirim (09:00 WIB)')).toBeVisible();
+    await page.getByRole('button', { name: 'Siang 13:00' }).click();
+    await page.getByRole('button', { name: '2 Hari', exact: true }).click();
+    const [save] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/api/v1/followup/config') && response.request().method() === 'PUT'),
+      page.getByRole('button', { name: 'Simpan Pengaturan' }).click(),
+    ]);
+    expect(save.ok()).toBe(true);
+    expect(save.request().postDataJSON()).toMatchObject({ scheduleTime: '13:00', inactivityHours: 48 });
+    await expect(page.getByText('Konfigurasi tersimpan')).toBeVisible();
   });
 
   test('3. Menampilkan riwayat pengiriman atau antrean kontak inaktif', async ({ page }) => {
-    // Verifikasi ada kontak inaktif atau riwayat di tabel
-    await expect(page.locator('text=Ummi Ruhama').or(page.locator('text=Hamdiko Cikal')).first()).toBeVisible({ timeout: 5000 });
+    await expect(page.getByText('Ummi Ruhama', { exact: true })).toBeVisible();
+    await expect(page.getByRole('row', { name: /Hamdiko Cikal/ })).toBeVisible();
   });
 });

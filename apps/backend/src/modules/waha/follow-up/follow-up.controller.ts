@@ -23,9 +23,13 @@ export class FollowUpController {
   constructor(private readonly followUpService: FollowUpService) {}
 
   private resolveTenantId(req: any): string | undefined {
-    const isSuper = req?.user?.roles?.includes('superadmin');
+    const isSuper =
+      req?.user?.roles?.includes('superadmin') ||
+      req?.user?.role === 'superadmin';
     if (isSuper) {
-      return req?.query?.tenantId;
+      throw new ForbiddenException(
+        'Fitur follow-up otomatis hanya tersedia untuk akun tenant.',
+      );
     }
     if (!req?.user?.tenantId) {
       throw new ForbiddenException(

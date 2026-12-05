@@ -48,6 +48,109 @@ describe('WahaService - Unit Tests (Features 1, 2, 6)', () => {
     expect(service).toBeDefined();
   });
 
+  describe('server-managed session webhooks', () => {
+    beforeEach(() => {
+      jest.replaceProperty(process, 'env', {
+        ...process.env,
+        WEBHOOK_URL: 'https://chat.example.invalid/api/waha/webhook/',
+        WAHA_WEBHOOK_SECRET: 'fixture-webhook-secret',
+      });
+    });
+
+    afterEach(() => jest.restoreAllMocks());
+
+    const trustedWebhooks = [
+      'http://backend:3030/api/v1/waha/webhook',
+      'https://chat.example.invalid/api/v1/waha/webhook',
+    ].map((url) => expect.objectContaining({
+      url,
+      customHeaders: [{ name: 'X-Webhook-Secret', value: 'fixture-webhook-secret' }],
+      events: expect.arrayContaining(['message', 'session.status']),
+    }));
+
+    it('uses only trusted callbacks and omits session configuration from the start response', async () => {
+      mockedAxios.post.mockResolvedValueOnce({
+        data: { name: 'tenant-session', status: 'STARTING', config: { webhooks: trustedWebhooks } },
+      });
+
+      const result = await service.startSession('tenant-session', 'channel-1');
+
+      expect(mockedAxios.post).toHaveBeenCalledWith(
+        expect.stringContaining('/api/sessions/start'),
+        expect.objectContaining({
+          name: 'tenant-session',
+          config: expect.objectContaining({ webhooks: trustedWebhooks }),
+        }),
+        expect.anything(),
+      );
+      expect(result).toEqual({ name: 'tenant-session', status: 'STARTING' });
+    });
+
+    it('replaces previous callbacks on restart while keeping non-webhook settings', async () => {
+      mockedAxios.get.mockResolvedValueOnce({
+        data: {
+          status: 'WORKING',
+          config: {
+            ignore: { status: true },
+            webhooks: [{ url: 'https://previous-callback.example.invalid' }],
+          },
+        },
+      });
+      mockedAxios.put.mockResolvedValueOnce({
+        data: { name: 'tenant-session', status: 'STARTING', config: {} },
+      });
+
+      const result = await service.restartSession('tenant-session');
+
+      expect(mockedAxios.put).toHaveBeenCalledWith(
+        expect.stringContaining('/api/sessions/tenant-session'),
+        {
+          name: 'tenant-session',
+          config: { ignore: { status: true }, webhooks: trustedWebhooks },
+        },
+        expect.anything(),
+      );
+      expect(mockedAxios.post).not.toHaveBeenCalled();
+      expect(result).toEqual({ name: 'tenant-session', status: 'STARTING' });
+    });
+
+    it('starts a stopped session only after saving the trusted callbacks', async () => {
+      mockedAxios.get.mockResolvedValueOnce({ data: { status: 'STOPPED' } });
+      mockedAxios.put.mockResolvedValueOnce({ data: { status: 'STOPPED' } });
+      mockedAxios.post.mockResolvedValueOnce({ data: { status: 'STARTING' } });
+
+      await expect(service.restartSession('tenant-session')).resolves.toEqual({
+        status: 'STARTING',
+      });
+      expect(mockedAxios.post).toHaveBeenCalledWith(
+        expect.stringContaining('/api/sessions/tenant-session/start'),
+        {},
+        expect.anything(),
+      );
+      expect(mockedAxios.put.mock.invocationCallOrder[0]).toBeLessThan(
+        mockedAxios.post.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('does not restart a stopped session if its callback configuration could not be replaced', async () => {
+      mockedAxios.get.mockResolvedValueOnce({ data: { status: 'STOPPED' } });
+      mockedAxios.put.mockRejectedValueOnce(new Error('WAHA unavailable'));
+
+      await expect(service.restartSession('tenant-session')).rejects.toThrow('WAHA unavailable');
+      expect(mockedAxios.post).not.toHaveBeenCalled();
+    });
+
+    it('omits configuration from the status response', async () => {
+      mockedAxios.get.mockResolvedValueOnce({
+        data: { status: 'WORKING', config: { webhooks: trustedWebhooks } },
+      });
+
+      await expect(service.getSession('tenant-session')).resolves.toEqual({
+        status: 'WORKING',
+      });
+    });
+  });
+
   describe('Feature 2: Tanda Baca (sendSeen) & Typing Presence', () => {
     it('harus memanggil /api/startTyping dengan format chatId yang benar', async () => {
       mockedAxios.post.mockResolvedValueOnce({ data: { success: true } });

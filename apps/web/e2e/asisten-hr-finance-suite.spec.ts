@@ -1,92 +1,126 @@
 import { test, expect } from '@playwright/test';
 
-test.describe('ASISTEN HR & FINANCE - E2E Comprehensive Suite', () => {
+const tenantId = 'tenant-hris-e2e';
+const employee = {
+  id: 'employee-e2e',
+  employeeName: 'Rani E2E',
+  phone: '628123450001',
+  nik: 'E2E-01',
+  department: 'Operasional',
+  position: 'Staf',
+  isRegisteredOnWa: true,
+  enabled: true,
+  lastActive: 'Terverifikasi',
+};
+
+test.describe('Asisten HR & Finance', () => {
   test.beforeEach(async ({ page }) => {
-    // Login menggunakan kredensial federasi Zafi Console
-    await page.goto('/');
-    await page.fill('#email', 'budi.santoso@zafii.test');
-    await page.fill('#password', 'password123');
-    await page.click('button:has-text("Masuk")');
-
-    // Tunggu navigasi dashboard terbuka
-    await expect(page.locator('text=Dashboard').first()).toBeVisible({ timeout: 15000 });
+    // Unknown API calls never reach local or remote services.
+    await page.route('**/api/v1/**', async (route) => {
+      await route.fulfill({ status: 501, json: { message: 'API belum disiapkan di fixture tes' } });
+    });
+    await page.route('**/api/v1/auth/login', (route) => route.fulfill({
+      json: { data: { user: { id: 'manager-e2e', name: 'Manajer E2E', email: 'manager@hris.test', roles: ['manager'], tenantId, hasSubscription: true } } },
+    }));
+    await page.route(`**/api/v1/tenant/${tenantId}/dashboard`, (route) => route.fulfill({
+      json: { data: { tenant: { id: tenantId, name: 'Tenant HRIS E2E', isOnboarded: true, metadata: { enabledMenus: ['assistant_chat', 'wa_whitelist', 'integrations'] } }, isGlobalOnboardingDisabled: true } },
+    }));
+    await page.route(/\/api\/v1\/(?:waha\/instances|knowledge|contacts\/hot-leads)(?:\/db)?(?:\?.*)?$/, (route) => route.fulfill({ json: { data: [] } }));
+    await page.route('**/api/v1/hris/assistant/stream', (route) => route.fulfill({ status: 204 }));
+    await page.goto('/', { waitUntil: 'commit' });
+    await page.getByLabel('Email', { exact: true }).fill('manager@hris.test');
+    await page.locator('#password').fill('fixture-password');
+    await page.getByRole('button', { name: 'Masuk', exact: true }).click();
+    await expect(page.getByRole('navigation').getByRole('button', { name: 'Dashboard' })).toBeVisible();
   });
 
-  test('Menu 1: Chat Asisten - Kirim pesan cuti & presensi memicu function call live ke HRIS', async ({ page }) => {
-    // Buka menu Chat Asisten
-    await page.click('button:has-text("Chat Asisten")');
+  test('menampilkan riwayat kontak whitelist dan detail hasil tool cuti', async ({ page }) => {
+    await page.route('**/api/v1/hris/whitelist', (route) => route.fulfill({ json: { data: { items: [employee] } } }));
+    await page.route('**/api/v1/hris/assistant/messages?*', (route) => {
+      expect(new URL(route.request().url()).searchParams.get('phone')).toBe(employee.phone);
+      return route.fulfill({
+        json: { data: [
+          { id: 'incoming-e2e', sender: 'user', content: 'Berapa sisa cuti saya?', createdAt: '2026-01-01T00:01:00Z' },
+          { id: 'reply-e2e', sender: 'bot', content: 'Sisa cuti Anda 8 hari.', createdAt: '2026-01-01T00:02:00Z',
+            toolCalls: [{ name: 'hris.cek_sisa_cuti', params: { nik: employee.nik }, status: 'SUCCESS', result: { sisa: 8 } }] },
+        ] },
+      });
+    });
 
-    // Verifikasi tampilan Playground Chat Asisten
-    await expect(page.locator('text=Playground Chat Asisten Internal')).toBeVisible();
-
-    // Klik tombol cepat Sisa Cuti Saya
-    const quickBtn = page.locator('button:has-text("Sisa Cuti Saya")');
-    await expect(quickBtn).toBeVisible();
-    await quickBtn.click();
-
-    // Tunggu bot merespon dengan badge tool call atau teks kuota cuti
-    await expect(page.locator('text=hris.cek_sisa_cuti').or(page.locator('text=kuota cuti')).first()).toBeVisible({ timeout: 10000 });
-
-    // Verifikasi inspector tool
-    await expect(page.locator('text=Inspector Pemanggilan Tool')).toBeVisible();
+    await page.getByRole('button', { name: 'Chat Asisten', exact: true }).click();
+    await expect(page.getByText('Berapa sisa cuti saya?', { exact: true })).toBeVisible();
+    await expect(page.getByText('Sisa cuti Anda 8 hari.', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: /hris\.cek_sisa_cuti/ }).click();
+    const inspector = page.getByRole('dialog');
+    await expect(inspector.getByRole('heading', { name: 'Detail Pemanggilan Tool' })).toBeVisible();
+    await expect(inspector).toContainText(employee.nik);
+    await expect(inspector).toContainText('"sisa": 8');
+    await expect(inspector).toContainText('SUCCESS');
   });
 
-  test('Menu 2: Whitelist Nomor WA - Sinkronisasi & daftar nomor terverifikasi HRIS', async ({ page }) => {
-    // Buka menu Whitelist Nomor WA
-    await page.click('button:has-text("Whitelist Nomor WA")');
+  test('menyinkronkan data karyawan dan menampilkan kontak hasil sinkronisasi', async ({ page }) => {
+    await page.route('**/api/v1/hris/whitelist', (route) => route.fulfill({ json: { data: { items: [] } } }));
+    await page.route('**/api/v1/hris/whitelist/sync', (route) => {
+      expect(route.request().method()).toBe('POST');
+      return route.fulfill({ json: { data: { items: [employee], syncedCount: 1 } } });
+    });
 
-    // Verifikasi halaman whitelist termuat
-    await expect(page.locator('text=Whitelist').or(page.locator('text=Nomor WhatsApp')).first()).toBeVisible();
-
-    // Verifikasi tombol tambah nomor
-    await expect(page.locator('button:has-text("Tambah Nomor")').first()).toBeVisible();
-
-    // Verifikasi list karyawan terverifikasi
-    await expect(page.locator('text=Terverifikasi').or(page.locator('text=Aktif')).first()).toBeVisible();
+    await page.getByRole('button', { name: 'Whitelist Nomor WA', exact: true }).click();
+    await expect(page.getByText(/Belum ada nomor di whitelist/)).toBeVisible();
+    await page.getByRole('button', { name: 'Sinkron Data Karyawan' }).click();
+    const row = page.getByRole('row', { name: /Rani E2E/ });
+    await expect(row).toContainText(employee.position);
+    await expect(row.getByRole('switch', { name: 'Toggle izin Rani E2E' })).toBeChecked();
+    await expect(page.getByText(/1 nomor karyawan berhasil disinkronkan/)).toBeVisible();
   });
 
-  test('Menu 3: Integrasi Sistem - Verifikasi konektivitas real-time ke Zafi Console & HRIS', async ({ page }) => {
-    // Buka menu Integrasi Sistem
-    await page.click('button:has-text("Integrasi Sistem")');
+  test('menampilkan jumlah karyawan saat HRIS terhubung dan status saat offline', async ({ page }) => {
+    let connected = true;
+    await page.route('**/api/v1/hris/health', (route) => route.fulfill({
+      json: { data: connected
+        ? { status: 'CONNECTED', totalKaryawanAktif: 17, latencyMs: 35 }
+        : { status: 'OFFLINE', totalKaryawanAktif: 0, latencyMs: 0 } },
+    }));
 
-    // Verifikasi header halaman
-    await expect(page.locator('text=Integrasi Sistem (HRIS & Accounting)')).toBeVisible();
-
-    // Verifikasi tombol periksa koneksi
-    const pingBtn = page.locator('button:has-text("Periksa Koneksi")');
-    await expect(pingBtn).toBeVisible();
-    await pingBtn.click();
-
-    // Verifikasi badge/sistem
-    await expect(page.locator('text=HRIS').first()).toBeVisible();
-    await expect(page.locator('text=ZAF Console').first()).toBeVisible();
+    await page.getByRole('button', { name: 'Integrasi Sistem', exact: true }).click();
+    await expect(page.getByText('17 Orang', { exact: true })).toBeVisible();
+    connected = false;
+    await page.getByRole('button', { name: 'Periksa Koneksi' }).click();
+    await expect(page.getByText('Offline', { exact: true })).toBeVisible();
+    await expect(page.getByText('17 Orang', { exact: true })).toHaveCount(0);
   });
 
-  test('Menu 4: Karyawan & Akses - Sinkronisasi data live dari HRIS & role permission', async ({ page }) => {
-    // Buka menu Karyawan & Akses
-    await page.click('button:has-text("Karyawan & Akses")');
+  for (const succeeds of [true, false]) {
+    test(`perubahan izin whitelist ${succeeds ? 'tersimpan saat API sukses' : 'dibatalkan saat API menolak'}`, async ({ page }) => {
+      let enabled = true;
+      await page.route('**/api/v1/hris/whitelist', (route) => route.fulfill({
+        json: { data: { items: [{ ...employee, enabled }] } },
+      }));
+      await page.route(`**/api/v1/hris/whitelist/${employee.id}`, (route) => {
+        expect(route.request().method()).toBe('PATCH');
+        expect(route.request().postDataJSON()).toEqual({ enabled: false });
+        if (succeeds) enabled = false;
+        return route.fulfill({ status: succeeds ? 200 : 403, json: {} });
+      });
 
-    // Verifikasi header halaman
-    await expect(page.locator('text=Karyawan & Hak Akses Asisten')).toBeVisible();
+      const menu = page.getByRole('button', { name: 'Whitelist Nomor WA', exact: true });
+      const toggle = page.getByRole('switch', { name: 'Toggle izin Rani E2E' });
+      await menu.click();
+      await expect(toggle).toBeChecked();
+      const result = page.waitForResponse((response) =>
+        new URL(response.url()).pathname === `/api/v1/hris/whitelist/${employee.id}` && response.request().method() === 'PATCH');
+      await toggle.click();
+      expect((await result).status()).toBe(succeeds ? 200 : 403);
 
-    // Uji tombol Sinkron Data HRIS
-    const syncBtn = page.locator('button:has-text("Sinkron Data HRIS")');
-    await expect(syncBtn).toBeVisible();
-    await syncBtn.click();
-
-    // Verifikasi tabel memuat header atau baris karyawan
-    await expect(page.locator('th:has-text("Karyawan")').first()).toBeVisible();
-    await expect(page.locator('table tbody tr').first()).toBeVisible();
-  });
-
-  test('Menu 5: Riwayat & Audit - Audit trail aktivitas sistem dan filter status', async ({ page }) => {
-    // Buka menu Riwayat & Audit
-    await page.click('button:has-text("Riwayat & Audit")');
-
-    // Verifikasi judul log audit
-    await expect(page.locator('text=Riwayat & Audit Log Asisten')).toBeVisible();
-
-    // Verifikasi status badge audit log
-    await expect(page.locator('text=SUCCESS').or(page.locator('text=UNAUTHORIZED')).first()).toBeVisible();
-  });
+      if (succeeds) {
+        await expect(page.getByText('Rani E2E diblokir dari Asisten')).toBeVisible();
+        await page.getByRole('navigation').getByRole('button', { name: 'Dashboard' }).click();
+        await menu.click();
+        await expect(toggle).toBeVisible();
+        await expect(toggle).not.toBeChecked();
+      } else {
+        await expect(toggle).toBeChecked();
+      }
+    });
+  }
 });

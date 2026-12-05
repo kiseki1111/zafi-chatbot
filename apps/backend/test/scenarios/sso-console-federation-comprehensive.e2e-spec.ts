@@ -39,7 +39,10 @@ describe('Skenario SSO Komprehensif (HTTP / Controller E2E)', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     (axios.post as jest.Mock).mockReset();
+    context.mockPrisma.tenant.update.mockResolvedValue(null);
     context.mockPrisma.refreshToken.create.mockResolvedValue({});
+    context.mockPrisma.refreshToken.findMany.mockResolvedValue([]);
+    context.mockPrisma.refreshToken.deleteMany.mockResolvedValue({ count: 0 });
     context.mockPrisma.auditLog.create.mockResolvedValue({});
   });
 
@@ -195,15 +198,15 @@ describe('Skenario SSO Komprehensif (HTTP / Controller E2E)', () => {
     const hash = await bcrypt.hash(refreshPlain, 4);
 
     let rotated = false;
-    context.mockPrisma.refreshToken.findFirst.mockImplementation(async () =>
+    context.mockPrisma.refreshToken.findMany.mockImplementation(async () =>
       rotated
-        ? null
-        : {
+        ? []
+        : [{
             id: 'rt-rot',
             userId: 'u-rot',
             tokenHash: hash,
             expiresAt: new Date(Date.now() + 60000),
-          },
+          }],
     );
     context.mockPrisma.refreshToken.delete.mockImplementation(async () => {
       rotated = true;

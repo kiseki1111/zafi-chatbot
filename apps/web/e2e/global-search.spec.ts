@@ -1,7 +1,10 @@
 import { test, expect } from '@playwright/test';
+import { mockModuleApi } from './module-fixtures';
 
 test.describe('E2E User Perspective: Global Omnisearch & Search History (Ctrl+K)', () => {
   test.beforeEach(async ({ page }) => {
+    await mockModuleApi(page);
+
     // 1. Masuk sebagai Demo Manajer
     await page.goto('/');
     const demoManagerBtn = page.locator('button:has-text("Demo Manajer")');
@@ -181,9 +184,10 @@ test.describe('E2E User Perspective: Global Omnisearch & Search History (Ctrl+K)
 
     // Modal tertutup setelah hasil dipilih
     await expect(searchInput).not.toBeVisible();
+    await expect(page).toHaveURL(/view=crm/);
   });
 
-  test('5. Navigasi Keyboard (Arrow Down, Arrow Up, Enter) berfungsi lancar', async ({ page }) => {
+  test('5. Navigasi Keyboard (Arrow Down, Enter) membuka hasil terpilih', async ({ page }) => {
     // Buka modal
     await page.keyboard.press('Control+k');
     const searchInput = page.locator('input[placeholder*="Cari kontak"]');
@@ -199,6 +203,7 @@ test.describe('E2E User Perspective: Global Omnisearch & Search History (Ctrl+K)
 
     // Verifikasi dialog tertutup dan halaman CRM terbuka
     await expect(searchInput).not.toBeVisible();
+    await expect(page).toHaveURL(/view=crm/);
   });
 
   test('6. State Kosong (Empty State) tampil ramah saat tidak ada hasil yang cocok', async ({ page }) => {

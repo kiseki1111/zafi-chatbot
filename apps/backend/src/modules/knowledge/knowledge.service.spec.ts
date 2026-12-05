@@ -3,13 +3,14 @@ import { KnowledgeService } from './knowledge.service';
 import { PrismaService } from '../../core/prisma/prisma.service';
 import { OPENAI_CLIENT } from '../../core/openai/openai.module';
 import { DataAgentService } from '../../features/knowledge-ingest/data-agent.service';
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 const sharp = require('sharp');
 
 describe('KnowledgeService', () => {
   let service: KnowledgeService;
 
   const mockPrismaService = {
+    $transaction: jest.fn(),
     knowledgeBase: {
       findMany: jest.fn(),
       findFirst: jest.fn(),
@@ -20,6 +21,7 @@ describe('KnowledgeService', () => {
     },
     resourceGroup: {
       findFirst: jest.fn(),
+      findMany: jest.fn(),
       update: jest.fn(),
     },
     tenant: {
@@ -46,6 +48,7 @@ describe('KnowledgeService', () => {
 
   beforeEach(async () => {
     jest.clearAllMocks();
+    mockPrismaService.$transaction.mockImplementation(async (run) => run(mockPrismaService));
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         KnowledgeService,
@@ -338,6 +341,10 @@ describe('KnowledgeService', () => {
       expect(res.success).toBe(true);
       expect(res.count).toBe(2);
       expect(res.deletedOriginal).toBe(true);
+      expect(mockPrismaService.$transaction).toHaveBeenCalledWith(
+        expect.any(Function),
+        { isolationLevel: 'Serializable' },
+      );
       expect(mockPrismaService.knowledgeBase.create).toHaveBeenCalledTimes(2);
       expect(mockPrismaService.knowledgeBase.deleteMany).toHaveBeenCalledWith({
         where: { id: 'kb-big-doc', tenantId: 'tenant-123' },
@@ -345,6 +352,96 @@ describe('KnowledgeService', () => {
       expect(mockDataAgentService.syncKnowledgeBase).toHaveBeenCalledWith(
         'tenant-123',
       );
+    });
+
+    it('preserves the source when a destination is missing or outside the tenant', async () => {
+      mockPrismaService.knowledgeBase.findFirst.mockResolvedValueOnce({ id: 'source' });
+      mockPrismaService.resourceGroup.findMany.mockResolvedValueOnce([]);
+
+      await expect(service.applySplitKnowledge('source', 'tenant-1', [
+        { title: 'Ringkasan', content: 'Isi ringkasan' },
+        { title: 'Siteplan', content: 'Isi siteplan', target: 'siteplan', targetGroupId: 'other' },
+      ])).rejects.toBeInstanceOf(NotFoundException);
+
+      expect(mockPrismaService.resourceGroup.findMany).toHaveBeenCalledWith({
+        where: { id: { in: ['other'] }, tenantId: 'tenant-1' },
+        select: { id: true, description: true },
+      });
+      expect(mockPrismaService.knowledgeBase.create).not.toHaveBeenCalled();
+      expect(mockPrismaService.knowledgeBase.deleteMany).not.toHaveBeenCalled();
+      expect(mockPrismaService.resourceGroup.update).not.toHaveBeenCalled();
+      expect(mockDataAgentService.syncKnowledgeBase).not.toHaveBeenCalled();
+    });
+
+    it('rejects a missing destination before starting any transaction', async () => {
+      await expect(service.applySplitKnowledge('source', 'tenant-1', [
+        { title: 'Siteplan', content: 'Isi siteplan', target: 'siteplan' },
+      ])).rejects.toBeInstanceOf(BadRequestException);
+
+      expect(mockPrismaService.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('keeps all writes inside the transaction and never deletes the source on a failed replacement', async () => {
+      const create = jest.fn().mockResolvedValue({ id: 'replacement' });
+      const deleteMany = jest.fn();
+      const update = jest.fn().mockRejectedValue(new Error('cluster write failed'));
+      mockPrismaService.$transaction.mockImplementationOnce(async (run) =>
+        run({
+          knowledgeBase: {
+            findFirst: jest.fn().mockResolvedValue({ id: 'source' }),
+            create,
+            deleteMany,
+          },
+          resourceGroup: {
+            findMany: jest.fn().mockResolvedValue([{ id: 'cluster', description: null }]),
+            update,
+          },
+        }),
+      );
+
+      await expect(service.applySplitKnowledge('source', 'tenant-1', [
+        { title: 'Ringkasan', content: 'Isi ringkasan' },
+        { title: 'Siteplan', content: 'Isi siteplan', target: 'siteplan', targetGroupId: 'cluster' },
+      ])).rejects.toThrow('cluster write failed');
+
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(deleteMany).not.toHaveBeenCalled();
+      expect(mockPrismaService.knowledgeBase.create).not.toHaveBeenCalled();
+      expect(mockDataAgentService.syncKnowledgeBase).not.toHaveBeenCalled();
+    });
+
+    it('reports a transaction concurrency conflict without syncing the vector index', async () => {
+      mockPrismaService.$transaction.mockRejectedValueOnce({ code: 'P2034' });
+
+      await expect(service.applySplitKnowledge('source', 'tenant-1', [
+        { title: 'Ringkasan', content: 'Isi ringkasan' },
+      ])).rejects.toBeInstanceOf(ConflictException);
+
+      expect(mockDataAgentService.syncKnowledgeBase).not.toHaveBeenCalled();
+    });
+
+    it('saves multiple topics into the same cluster when the source is retained', async () => {
+      mockPrismaService.knowledgeBase.findFirst.mockResolvedValueOnce({ id: 'source' });
+      mockPrismaService.resourceGroup.findMany.mockResolvedValueOnce([
+        { id: 'siteplan', description: 'Informasi sebelumnya' },
+      ]);
+
+      const result = await service.applySplitKnowledge('source', 'tenant-1', [
+        { title: 'A', content: 'Isi A', target: 'siteplan', targetGroupId: 'siteplan' },
+        { title: 'B', content: 'Isi B', target: 'siteplan', targetGroupId: 'siteplan' },
+      ], true);
+
+      expect(result).toMatchObject({ siteplanCount: 2, deletedOriginal: false });
+      expect(mockPrismaService.knowledgeBase.deleteMany).not.toHaveBeenCalled();
+      expect(mockPrismaService.resourceGroup.update).toHaveBeenCalledTimes(1);
+      const update = mockPrismaService.resourceGroup.update.mock.calls[0][0];
+      expect(update.where).toEqual({ id: 'siteplan', tenantId: 'tenant-1' });
+      expect(JSON.parse(update.data.description)).toEqual([
+        expect.objectContaining({ content: 'Informasi sebelumnya' }),
+        expect.objectContaining({ title: 'A', content: 'Isi A' }),
+        expect.objectContaining({ title: 'B', content: 'Isi B' }),
+      ]);
     });
 
     it('berhasil memindahkan materi topik ke Knowledge Siteplan Cluster (moveToSiteplan)', async () => {
@@ -409,12 +506,9 @@ describe('KnowledgeService', () => {
           'PT Rindang Alam Semesta. Unit: MAS 3= 90, SKYLAND= 70, RAS= 101. Harga: 182jt. Listrik: 1300VA. KPR: BSN & BSI.',
       });
 
-      mockPrismaService.resourceGroup.findFirst.mockResolvedValueOnce({
-        id: 'group-rindang-1',
-        name: 'MAS 3',
-        tenantId: 'tenant-rindang',
-        description: '[]',
-      });
+      mockPrismaService.resourceGroup.findMany.mockResolvedValueOnce([
+        { id: 'group-rindang-1', description: '[]' },
+      ]);
 
       mockPrismaService.knowledgeBase.create.mockResolvedValue({
         id: 'kb-new-1',

@@ -392,7 +392,6 @@ export class WahaController
   @Post('instances')
   async createInstance(
     @Body('name') name: string,
-    @Body('webhookUrl') webhookUrl?: string,
     @Body('channelAccountId') channelAccountId?: string,
     @Body('tenantId') tenantId?: string,
     @Req() req?: any,
@@ -482,33 +481,8 @@ export class WahaController
         }
       }
 
-      const rawWebhooks: string[] = [];
-
-      if (process.env.WEBHOOK_URL) {
-        rawWebhooks.push(process.env.WEBHOOK_URL);
-      }
-      const isPrivateWebhook = webhookUrl
-        ? typeof (this.wahaService as any)?.isInternalOrPrivateUrl === 'function'
-          ? (this.wahaService as any).isInternalOrPrivateUrl(webhookUrl)
-          : webhookUrl.includes('localhost') || webhookUrl.includes('127.0.0.1')
-        : false;
-      if (webhookUrl && !isPrivateWebhook) {
-        rawWebhooks.push(webhookUrl);
-      }
-
-      // Webhook internal Docker network (primary & fast)
-      rawWebhooks.push('http://backend:3030/api/v1/waha/webhook');
-
-      // Deduplikasi webhook URL agar tidak mendaftarkan endpoint yang sama berulang kali
-      const webhooks = Array.from(new Set(rawWebhooks.filter(Boolean)));
-
-      this.logger.log(
-        `[WAHA] Mendaftarkan webhook aktif: ${webhooks.join(', ')}`,
-      );
-
       return await this.wahaService.startSession(
         cleanName,
-        webhooks,
         channelAccountId,
         effectiveTenantId,
       );

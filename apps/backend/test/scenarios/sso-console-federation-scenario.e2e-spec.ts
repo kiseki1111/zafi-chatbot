@@ -25,12 +25,15 @@ describe('Skenario SSO: federasi login Chatbot <-> ZAF Console', () => {
   let app: INestApplication;
   const CONSOLE_SSO_KEY = 'e2e-test-console-sso-key-not-for-production-use';
 
-  function buildApp(configOverrides: Record<string, any> = {}) {
-    return createTestApp({ imports: [AuthModule] }, (builder) =>
+  async function buildApp(configOverrides: Record<string, any> = {}) {
+    const testContext = await createTestApp({ imports: [AuthModule] }, (builder) =>
       builder
         .overrideProvider(ConfigService)
         .useValue(createMockConfigService(configOverrides)),
     );
+    testContext.mockPrisma.tenant.update.mockResolvedValue(null);
+    testContext.mockPrisma.refreshToken.deleteMany.mockResolvedValue({ count: 0 });
+    return testContext;
   }
 
   afterEach(async () => {

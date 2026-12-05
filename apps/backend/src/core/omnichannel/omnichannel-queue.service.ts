@@ -1,9 +1,17 @@
-import { Injectable, Logger, Optional, BeforeApplicationShutdown } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  Optional,
+  BeforeApplicationShutdown,
+} from '@nestjs/common';
 import { IncomingMessage } from './interfaces/incoming-message.interface';
 import { CsService } from '../../features/agent-cs/cs.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { AlertService } from '../../modules/monitoring/alert.service';
 import { resolveTenantCapacity } from '../../features/web-dashboard/tenant/tenant.service';
+import { ConsoleEntitlementService } from './console-entitlement.service';
+
+type TenantQuotaStatus = 'allowed' | 'blocked' | 'unavailable';
 
 @Injectable()
 export class OmnichannelQueueService implements BeforeApplicationShutdown {
@@ -33,6 +41,7 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
     private readonly csService: CsService,
     private readonly prisma: PrismaService,
     @Optional() private readonly alertService?: AlertService,
+    private readonly consoleEntitlement?: ConsoleEntitlementService,
   ) {}
 
   // ponytail: flush all pending debounce buffers on graceful shutdown to prevent message drop in RAM
@@ -141,9 +150,16 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
             continue; // Skip reply AI
           }
 
-          // ponytail: jika kuota tenant habis, otomatis alihkan percakapan ke mode human (admin takeover)
           const tenantId = conversation?.whatsappInstance?.tenantId;
-          if (tenantId && (await this.isTenantQuotaExceeded(tenantId))) {
+          const quotaStatus = tenantId
+            ? await this.checkTenantQuota(tenantId)
+            : 'allowed';
+          if (quotaStatus === 'unavailable') {
+            throw new Error(
+              'Validasi entitlement atau kuota tenant tidak tersedia',
+            );
+          }
+          if (quotaStatus === 'blocked') {
             if (conversation?.id) {
               await Promise.resolve(
                 this.prisma.conversation?.update?.({
@@ -153,7 +169,7 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
               ).catch(() => null);
             }
             this.logger.log(
-              `[Omnichannel] Kuota tenant ${tenantId} telah habis. Chat ${task.senderId} dialihkan otomatis ke mode human (admin takeover).`,
+              `[Omnichannel] Entitlement atau kuota tenant ${tenantId} tidak mengizinkan AI. Chat ${task.senderId} dialihkan otomatis ke mode human (admin takeover).`,
             );
             this.taskStartTimes.delete(taskKey);
             continue; // Skip reply AI, admin manusia mengambil alih di web dashboard
@@ -173,7 +189,9 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
             setTimeout(
               () =>
                 reject(
-                  new Error('Batas waktu pemrosesan pesan habis (Timeout 120s)'),
+                  new Error(
+                    'Batas waktu pemrosesan pesan habis (Timeout 120s)',
+                  ),
                 ),
               120000, // 2 menit per attempt — cukup waktu untuk server yang sibuk
             ),
@@ -195,12 +213,15 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
 
           const startTime = this.taskStartTimes.get(taskKey)!;
           const elapsedMs = Date.now() - startTime;
-          const remainingDurationMs =
-            this.MAX_RETRY_DURATION_MS - elapsedMs;
+          const remainingDurationMs = this.MAX_RETRY_DURATION_MS - elapsedMs;
 
           // ponytail: jangan pernah kirim pesan "sistem sedang sibuk" ke customer.
           // Terus retry selama ada waktu & retry count belum habis.
-          if (!isResponseHandled && retryCount < maxRetries && remainingDurationMs > 0) {
+          if (
+            !isResponseHandled &&
+            retryCount < maxRetries &&
+            remainingDurationMs > 0
+          ) {
             (task as any)._retryCount = retryCount + 1;
 
             // Exponential backoff: 1s, 2s, 4s, 8s, ... max 60s
@@ -267,65 +288,117 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
   }
 
   // ponytail: cek apakah kuota akun tenant sudah mencapai batas limit (MAU > 110% atau AI habis)
-  private async isTenantQuotaExceeded(tenantId: string): Promise<boolean> {
+  private async checkTenantQuota(tenantId: string): Promise<TenantQuotaStatus> {
     try {
       const tenant = await Promise.resolve(
         this.prisma.tenant?.findUnique?.({
           where: { id: tenantId },
           select: {
+            consoleCustomerId: true,
             metadata: true,
             whatsappInstances: { select: { instanceName: true } },
           },
         }),
-      ).catch(() => null);
-      if (!tenant) return false;
-
-      const capacity = resolveTenantCapacity(tenant.metadata);
-      if (capacity.isDeveloper) return false;
-      if (capacity.isTrialExpired) return true; // ponytail: trial 14 hari kadaluarsa otomatis hentikan bot
-      if (capacity.planKey === null) return true; // Akun tanpa paket dianggap limit
+      );
+      if (!tenant) return 'blocked';
 
       const instanceNames =
         tenant.whatsappInstances?.map((i: any) => i.instanceName) || [];
-      if (instanceNames.length === 0) return false;
+
+      if (tenant.consoleCustomerId) {
+        const entitlement = await this.consoleEntitlement?.chatbotEntitlement(
+          tenant.consoleCustomerId,
+        );
+        if (!entitlement) return 'unavailable';
+        if (!entitlement.allowed) return 'blocked';
+        const aiResponseLimit = entitlement.limits.aiResponsesPerMonth;
+        const activeContactLimit = entitlement.limits.activeContactsPerMonth;
+        if (
+          typeof aiResponseLimit !== 'number' ||
+          !Number.isInteger(aiResponseLimit) ||
+          aiResponseLimit < 0 ||
+          typeof activeContactLimit !== 'number' ||
+          !Number.isInteger(activeContactLimit) ||
+          activeContactLimit < 0
+        ) {
+          return 'unavailable';
+        }
+        if (
+          !this.prisma.message?.count ||
+          !this.prisma.conversation?.findMany
+        ) {
+          return 'unavailable';
+        }
+        const now = new Date();
+        const monthStart = new Date(
+          Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1),
+        );
+
+        // shortcut: count-then-check may overshoot under concurrent WA queues; use shared reservations if strict caps are required.
+        const aiUsed = await this.prisma.message.count({
+          where: {
+            senderType: 'bot',
+            createdAt: { gte: monthStart },
+            conversation: { instanceName: { in: instanceNames } },
+          },
+        });
+        if (aiUsed >= aiResponseLimit) return 'blocked';
+
+        const contacts = await this.prisma.conversation.findMany({
+          where: {
+            instanceName: { in: instanceNames },
+            lastMessageAt: { gte: monthStart },
+            contact: { phone: { not: { contains: 'broadcast' } } },
+          },
+          select: { contactId: true },
+          distinct: ['contactId'],
+        });
+        if (contacts.length > activeContactLimit) {
+          return 'blocked';
+        }
+        return 'allowed';
+      }
+
+      const capacity = resolveTenantCapacity(tenant.metadata);
+      if (capacity.isDeveloper) return 'allowed';
+      if (capacity.isTrialExpired) return 'blocked'; // ponytail: trial 14 hari kadaluarsa otomatis hentikan bot
+      if (capacity.planKey === null) return 'blocked'; // Akun lokal tanpa paket dianggap limit
+      if (instanceNames.length === 0) return 'allowed';
 
       // 1. Validasi kuota respons AI bulanan
-      if (capacity.maxAiResponses > 0 && this.prisma.message?.count) {
-        const aiUsed =
-          (await Promise.resolve(
-            this.prisma.message.count({
-              where: {
-                senderType: 'bot',
-                conversation: { instanceName: { in: instanceNames } },
-              },
-            }),
-          ).catch(() => 0)) ?? 0;
+      if (capacity.maxAiResponses > 0) {
+        if (!this.prisma.message?.count) return 'unavailable';
+        const aiUsed = await this.prisma.message.count({
+          where: {
+            senderType: 'bot',
+            conversation: { instanceName: { in: instanceNames } },
+          },
+        });
         if (aiUsed >= capacity.maxAiResponses) {
-          return true;
+          return 'blocked';
         }
       }
 
       // 2. Validasi soft-limit 110% MAU
-      if (capacity.maxMau > 0 && this.prisma.conversation?.findMany) {
+      if (capacity.maxMau > 0) {
+        if (!this.prisma.conversation?.findMany) return 'unavailable';
         const softLimitMau = Math.round(capacity.maxMau * 1.1);
-        const conversations = await Promise.resolve(
-          this.prisma.conversation.findMany({
-            where: {
-              instanceName: { in: instanceNames },
-              contact: { phone: { not: { contains: 'broadcast' } } },
-            },
-            select: { contactId: true },
-            distinct: ['contactId'],
-          }),
-        ).catch(() => []);
+        const conversations = await this.prisma.conversation.findMany({
+          where: {
+            instanceName: { in: instanceNames },
+            contact: { phone: { not: { contains: 'broadcast' } } },
+          },
+          select: { contactId: true },
+          distinct: ['contactId'],
+        });
         if (conversations.length > softLimitMau) {
-          return true;
+          return 'blocked';
         }
       }
 
-      return false;
+      return 'allowed';
     } catch {
-      return false;
+      return 'unavailable';
     }
   }
 }

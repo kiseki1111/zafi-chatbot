@@ -1,91 +1,138 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 
-test.describe('Tier & Trial Accounts UI E2E Test Suite (Playwright)', () => {
+const superadmin = {
+  id: 'fixture-superadmin',
+  name: 'Admin Uji',
+  email: 'superadmin@chatbot.test',
+  roles: ['superadmin'],
+  tenantId: null,
+  hasSubscription: true,
+};
+
+async function submitLogin(page: Page, email: string) {
+  await page.getByLabel('Email', { exact: true }).fill(email);
+  await page.locator('#password').fill('Password123!');
+  await page.getByRole('button', { name: 'Masuk', exact: true }).click();
+}
+
+async function openTrialForm(page: Page) {
+  await page.route('**/api/v1/auth/login', (route) => route.fulfill({ json: { user: superadmin } }));
+  await page.route('**/api/v1/platform/stats', (route) => route.fulfill({ json: { data: {
+    totalClients: 0, totalInstances: 0, activeInstances: 0, totalMessages: 0,
+    totalContacts: 0, totalWebhookLogs: 0, totalAiMessages: 0, instancesByStatus: [],
+  } } }));
+  await page.route('**/api/v1/tenant/clients/all', (route) => route.fulfill({ json: { data: [] } }));
+
+  await page.goto('/');
+  await submitLogin(page, superadmin.email);
+  await page.getByRole('button', { name: 'Kelola Klien', exact: true }).click();
+  await page.getByRole('button', { name: 'Tambah Perusahaan Baru' }).click();
+  const form = page.getByRole('dialog', { name: 'Tambah Perusahaan Klien Baru' });
+  await expect(form).toBeVisible();
+  await form.getByPlaceholder('Contoh: PT Harmoni Land Properti').fill('PT Properti Trial Uji');
+  await form.getByPlaceholder('Contoh: Budi Pratama').fill('Manager Uji');
+  await form.getByPlaceholder('manager@perusahaan.com').fill('trial@chatbot.test');
+  return form;
+}
+
+test.describe('Tier & Trial Accounts UI (mock API)', () => {
   test.beforeEach(async ({ page }) => {
-    // Kunjungi halaman utama dan bersihkan sesi agar selalu mulai dari form login
+    for (const path of ['contacts/hot-leads?*', 'waha/instances*', 'waha/instances/db?*', 'knowledge?*']) {
+      await page.route(`**/api/v1/${path}`, (route) => route.fulfill({ json: { data: [] } }));
+    }
+  });
+
+  test('form login menerima email dan password akun trial', async ({ page }) => {
     await page.goto('/');
-    await page.evaluate(() => {
-      localStorage.clear();
-      sessionStorage.clear();
+    await expect(page.getByLabel('Email', { exact: true })).toHaveAttribute('type', 'email');
+    await expect(page.locator('#password')).toHaveAttribute('type', 'password');
+    await expect(page.getByRole('button', { name: 'Masuk', exact: true })).toBeEnabled();
+  });
+
+  test('superadmin membuat trial 14 hari dan menyalin pesan WhatsApp', async ({ page }) => {
+    const welcomeMessage = 'Halo Manager Uji, trial PT Properti Trial Uji aktif selama 14 hari.';
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator.clipboard, 'writeText', {
+        value: async (value: string) => { sessionStorage.setItem('test:clipboard', value); },
+      });
     });
-    await page.reload();
-  });
+    await page.route('**/api/v1/tenant/clients', (route) => route.fulfill({
+      status: 201,
+      json: { trialExpiresAt: '2026-12-18T12:00:00.000Z', welcomeMessage },
+    }));
+    const form = await openTrialForm(page);
 
-  test('1. UI Form Login siap menerima input kredensial akun trial & tier', async ({ page }) => {
-    await expect(page.locator('#email')).toBeVisible();
-    await expect(page.locator('#password')).toBeVisible();
-    await expect(page.locator('button:has-text("Masuk")')).toBeVisible();
-  });
-
-  test('2. Superadmin membuat Akun Trial 14 Hari baru di menu Kelola Klien & tombol Salin WA muncul', async ({ page }) => {
-    // 1. Masuk via preset Superadmin
-    const demoSuperadminBtn = page.locator('button:has-text("Demo Superadmin")');
-    if (await demoSuperadminBtn.isVisible()) {
-      await demoSuperadminBtn.click();
-    } else {
-      // Fallback direct login form jika preset dev mode tersembunyi
-      await page.fill('#email', 'superadmin@umkm.id');
-      await page.fill('#password', 'Admin@123');
-      await page.click('button:has-text("Masuk")');
-    }
-
-    // 2. Navigasi ke menu Kelola Klien
-    const clientsMenuBtn = page.locator('button:has-text("Kelola Klien"):visible').first();
-    await expect(clientsMenuBtn).toBeVisible({ timeout: 15000 });
-    await clientsMenuBtn.click();
-
-    // 3. Klik tombol Tambah Perusahaan Klien Baru
-    const addClientBtn = page.locator('button:has-text("Tambah Perusahaan"):visible').first();
-    await expect(addClientBtn).toBeVisible({ timeout: 15000 });
-    await addClientBtn.click();
-
-    // 4. Verifikasi modal pembuatan klien trial terbuka
-    await expect(page.locator('text=Tambah Perusahaan Klien Baru')).toBeVisible();
-    await expect(page.locator('button:has-text("Buat Akun Trial 14 Hari")')).toBeVisible();
-
-    // 5. Isi form pendaftaran trial klien
-    const uniqueId = Date.now().toString().slice(-4);
-    await page.fill('input[placeholder*="PT Harmoni"]', `PT Properti Trial ${uniqueId}`);
-    await page.fill('input[placeholder*="Budi Pratama"]', `Manager Trial ${uniqueId}`);
-    await page.fill('input[placeholder*="manager@perusahaan.com"]', `trial_${uniqueId}@perusahaan.com`);
-
-    // 6. Klik tombol buat akun trial
-    await page.click('button:has-text("Buat Akun Trial 14 Hari")');
-
-    // 7. Jika API mock/live merespons dialog sukses (atau toast sukses)
-    const successModalTitle = page.locator('text=Akun Trial 14 Hari Berhasil Dibuat');
-    const copyWaBtn = page.locator('button:has-text("Salin Pesan WhatsApp")');
-
-    // Evaluasi jika dialog sukses muncul
-    if (await successModalTitle.isVisible({ timeout: 4000 }).catch(() => false)) {
-      await expect(copyWaBtn).toBeVisible();
-      await expect(page.locator('text=14 Hari')).toBeVisible();
-      await page.click('button:has-text("Selesai")');
-    }
-  });
-
-  test('3. Pengujian UI Penolakan Akun Trial yang Sudah Expired (>14 Hari)', async ({ page }) => {
-    // Masukkan kredensial akun trial kadaluarsa
-    await page.fill('#email', 'trial.expired@perusahaan.com');
-    await page.fill('#password', 'Trial@123');
-    await page.click('button:has-text("Masuk")');
-
-    // Verifikasi pesan toast/alert penolakan masa trial habis
-    const errorNotice = page.locator('text=Masa trial 14 hari akun Anda telah berakhir').or(
-      page.locator('text=keliru').or(page.locator('text=Gagal'))
+    const create = page.waitForRequest((request) =>
+      new URL(request.url()).pathname === '/api/v1/tenant/clients' && request.method() === 'POST',
     );
-    await expect(errorNotice.first()).toBeVisible({ timeout: 6000 });
+    await form.getByRole('button', { name: 'Buat Akun Trial 14 Hari' }).click();
+    expect((await create).postDataJSON()).toMatchObject({
+      companyName: 'PT Properti Trial Uji',
+      managerName: 'Manager Uji',
+      managerEmail: 'trial@chatbot.test',
+      category: 'general',
+      enabledMenus: expect.arrayContaining(['overview', 'chatbot']),
+    });
+
+    await expect(form).toBeHidden();
+    const success = page.getByRole('dialog', { name: 'Akun Trial 14 Hari Berhasil Dibuat!' });
+    await expect(success).toContainText('trial@chatbot.test');
+    await expect(success).toContainText('14 Hari (s/d 18 Desember 2026)');
+    await expect(success).toContainText(welcomeMessage);
+    await success.getByRole('button', { name: 'Salin Pesan WhatsApp' }).click();
+    await expect.poll(() => page.evaluate(() => sessionStorage.getItem('test:clipboard'))).toBe(welcomeMessage);
+    await success.getByRole('button', { name: 'Selesai' }).click();
+    await expect(success).toBeHidden();
   });
 
-  test('4. Akun Tier Aktif (Lite, Bronze, Silver, Gold, Dev) dapat masuk ke Dashboard', async ({ page }) => {
-    // Masuk dengan preset manajer demo yang aktif
-    const demoManagerBtn = page.locator('button:has-text("Demo Manajer")');
-    if (await demoManagerBtn.isVisible()) {
-      await demoManagerBtn.click();
-      // Pastikan masuk ke dashboard manajer
-      await expect(page.locator('text=Dashboard').first()).toBeVisible({ timeout: 10000 });
-      // Navigasi menu utama tersedia
-      await expect(page.locator('text=Pelanggan (CRM)').or(page.locator('text=Bot WhatsApp')).first()).toBeVisible();
-    }
+  test('pembuatan trial yang ditolak menampilkan alasan dan mempertahankan form', async ({ page }) => {
+    const error = 'Email manager sudah digunakan.';
+    await page.route('**/api/v1/tenant/clients', (route) =>
+      route.fulfill({ status: 409, json: { message: error } }),
+    );
+    const form = await openTrialForm(page);
+
+    await form.getByRole('button', { name: 'Buat Akun Trial 14 Hari' }).click();
+    await expect(page.getByText(error, { exact: true })).toBeVisible();
+    await expect(form).toBeVisible();
+    await expect(form.getByPlaceholder('manager@perusahaan.com')).toHaveValue('trial@chatbot.test');
+    await expect(page.getByRole('dialog', { name: 'Akun Trial 14 Hari Berhasil Dibuat!' })).toBeHidden();
   });
+
+  test('trial kedaluwarsa menampilkan penolakan 403 dari API', async ({ page }) => {
+    const error = 'Masa trial 14 hari akun Anda telah berakhir.';
+    await page.route('**/api/v1/auth/login', (route) =>
+      route.fulfill({ status: 403, json: { message: error } }),
+    );
+    await page.goto('/');
+    await submitLogin(page, 'trial.expired@chatbot.test');
+
+    await expect(page.getByText(error, { exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Masuk ke akun Anda' })).toBeVisible();
+  });
+
+  for (const tier of ['lite', 'bronze', 'silver', 'gold', 'developer']) {
+    test(`akun ${tier} aktif masuk dengan kredensial akun tersebut`, async ({ page }) => {
+      const email = `manager.${tier}@chatbot.test`;
+      const tenantId = `fixture-tenant-${tier}`;
+      const name = `Manager Paket ${tier}`;
+      await page.route('**/api/v1/auth/login', (route) => route.fulfill({ json: { user: {
+        id: `fixture-user-${tier}`, name, email, roles: ['manager'], tenantId, hasSubscription: true,
+      } } }));
+      await page.route(`**/api/v1/tenant/${tenantId}/dashboard`, (route) => route.fulfill({ json: { data: {
+        tenant: { id: tenantId, name: `Tenant ${tier}`, isOnboarded: true, metadata: {} },
+        isGlobalOnboardingDisabled: true,
+      } } }));
+      await page.goto('/');
+      const login = page.waitForRequest((request) =>
+        new URL(request.url()).pathname === '/api/v1/auth/login' && request.method() === 'POST',
+      );
+      await submitLogin(page, email);
+
+      expect((await login).postDataJSON()).toMatchObject({ email, passwordPlain: 'Password123!' });
+      await expect(page).toHaveURL(/\?view=overview$/);
+      await expect(page.getByRole('button', { name: 'Dashboard', exact: true }).first()).toBeVisible();
+      await expect(page.getByText(name, { exact: true }).first()).toBeVisible();
+    });
+  }
 });

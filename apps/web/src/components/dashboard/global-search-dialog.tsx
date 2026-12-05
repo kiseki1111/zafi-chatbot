@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { useAuthStore } from "@/lib/auth-store";
 import { useAppStore } from "@/lib/app-store";
+import { canAccess } from "@/lib/rbac";
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 interface SearchResultItem {
@@ -44,7 +45,7 @@ const NAV_COMMANDS = [
   { label: "Follow-Up", icon: Activity, view: "followup", keywords: ["followup", "follow", "up", "jadwal", "pengingat"] },
   { label: "Pengaturan Bot AI", icon: Settings, view: "settings", keywords: ["setting", "pengaturan", "bot", "ai", "asisten"] },
   { label: "Koneksi WhatsApp (QR)", icon: Smartphone, view: "settings", keywords: ["koneksi", "qr", "scan", "whatsapp", "sesi"] },
-];
+] as const;
 
 const CATEGORY_META: Record<string, { label: string; icon: React.ElementType; color: string }> = {
   contact: { label: "Kontak", icon: Users, color: "text-blue-600 bg-blue-50 dark:bg-blue-950/40" },
@@ -150,7 +151,7 @@ interface GlobalSearchDialogProps {
 
 export function GlobalSearchDialog({ open, onClose }: GlobalSearchDialogProps) {
   const { user } = useAuthStore();
-  const { setView, setActiveContactId, setActiveSessionId } = useAppStore();
+  const { setView, setActiveContactId, setActiveSessionId, enabledMenus } = useAppStore();
   const { history, push: pushHistory, remove: removeHistory, clear: clearHistory, refresh: refreshHistory } =
     useSearchHistory(user?.id || "anon");
 
@@ -190,13 +191,20 @@ export function GlobalSearchDialog({ open, onClose }: GlobalSearchDialogProps) {
   }, [open]);
 
   // ─── Nav Matches (instant, local) ────────────────────────────────────────
+  const allowedNavCommands = React.useMemo(
+    () => user
+      ? NAV_COMMANDS.filter((cmd) => canAccess(user.role, cmd.view, enabledMenus, user))
+      : [],
+    [user, enabledMenus],
+  );
+
   const navMatches = React.useMemo(() => {
     if (!q.trim()) return [];
     const lq = q.toLowerCase();
-    return NAV_COMMANDS.filter((cmd) =>
+    return allowedNavCommands.filter((cmd) =>
       cmd.keywords.some((k) => k.includes(lq)) || cmd.label.toLowerCase().includes(lq)
     );
-  }, [q]);
+  }, [allowedNavCommands, q]);
 
   // ─── Stream Search ────────────────────────────────────────────────────────
   const doSearch = React.useCallback(
@@ -293,7 +301,7 @@ export function GlobalSearchDialog({ open, onClose }: GlobalSearchDialogProps) {
 
   // ─── Actions ─────────────────────────────────────────────────────────────
   const handleNavSelect = React.useCallback(
-    (cmd: (typeof NAV_COMMANDS)[0]) => {
+    (cmd: (typeof NAV_COMMANDS)[number]) => {
       setView(cmd.view as any);
       pushHistory(q || cmd.label);
       onClose();
@@ -482,7 +490,7 @@ export function GlobalSearchDialog({ open, onClose }: GlobalSearchDialogProps) {
               <div>
                 <p className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider mb-2">Navigasi Cepat</p>
                 <div className="grid grid-cols-2 gap-1.5">
-                  {NAV_COMMANDS.slice(0, 6).map((cmd) => {
+                  {allowedNavCommands.slice(0, 6).map((cmd) => {
                     const Icon = cmd.icon;
                     return (
                       <button

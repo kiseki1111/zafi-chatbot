@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { mockModuleApi } from './module-fixtures';
 
 test.describe('E2E Siteplan Kavling & Ketersediaan Unit', () => {
   const MOCK_GROUPS = [
@@ -52,6 +53,8 @@ test.describe('E2E Siteplan Kavling & Ketersediaan Unit', () => {
   ];
 
   test.beforeEach(async ({ page }) => {
+    await mockModuleApi(page);
+
     // Mock API availability groups
     await page.route('**/api/v1/availability/groups*', async (route) => {
       await route.fulfill({
@@ -65,7 +68,7 @@ test.describe('E2E Siteplan Kavling & Ketersediaan Unit', () => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ tenant: { name: 'Zafi Royal Residence' } }),
+        body: JSON.stringify({ tenant: { name: 'Zafi Royal Residence', isOnboarded: true, metadata: { enabledMenus: ['availability'] } } }),
       });
     });
 
@@ -103,10 +106,17 @@ test.describe('E2E Siteplan Kavling & Ketersediaan Unit', () => {
     // Ketik kode blok yang dicari
     await searchInput.fill('A-01');
     await expect(page.locator('text=Blok A-01').first()).toBeVisible();
+    await expect(page.getByText('Blok A-02', { exact: true })).toHaveCount(0);
 
     // Kosongkan kembali
     await searchInput.fill('');
     await expect(searchInput).toHaveValue('');
+
+    await page.getByRole('combobox').filter({ hasText: 'Semua Status' }).click();
+    await page.getByRole('option', { name: 'Proses Bank (Orange)' }).click();
+    await expect(page.getByText('Blok A-02', { exact: true })).toBeVisible();
+    await expect(page.getByText('Blok A-01', { exact: true })).toHaveCount(0);
+    await expect(page.getByText('Blok A-03', { exact: true })).toHaveCount(0);
   });
 
   test('3. Menampilkan daftar unit kavling / grid blok dengan status badge yang jelas', async ({ page }) => {
@@ -117,15 +127,13 @@ test.describe('E2E Siteplan Kavling & Ketersediaan Unit', () => {
   });
 
   test('4. Modal Tambah Unit dapat dibuka dan memiliki elemen formulir', async ({ page }) => {
-    const addUnitBtn = page.locator('button:has-text("Tambah Unit")').first();
-    if (await addUnitBtn.isVisible()) {
-      await addUnitBtn.click();
+    await page.getByRole('button', { name: 'Tambah Unit', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Tambah Unit Baru' });
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByLabel('Nama Blok / Kode')).toBeVisible();
+    await expect(dialog.getByRole('combobox').filter({ hasText: 'Unit Ready' })).toBeVisible();
 
-      // Verifikasi dialog tambah unit muncul
-      await expect(page.locator('text=Tambah Unit').or(page.locator('text=Kode Unit')).first()).toBeVisible();
-
-      // Tutup modal
-      await page.keyboard.press('Escape');
-    }
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
   });
 });

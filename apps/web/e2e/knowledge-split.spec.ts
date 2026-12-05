@@ -1,7 +1,10 @@
 import { test, expect } from '@playwright/test';
+import { mockModuleApi } from './module-fixtures';
 
 test.describe('E2E Knowledge AI Segmentation (Pecah Materi)', () => {
   test.beforeEach(async ({ page }) => {
+    await mockModuleApi(page);
+
     // Mock response untuk daftar knowledge base agar memiliki 1 dokumen panjang
     await page.route('**/api/v1/knowledge?*', async (route) => {
       await route.fulfill({
@@ -112,9 +115,10 @@ test.describe('E2E Knowledge AI Segmentation (Pecah Materi)', () => {
   });
 
   test('User melihat dokumen sumber langsung dan dapat mengalihkan proses ke Background Task', async ({ page }) => {
-    // Tunda response split-preview agar state loading dan tombol background tetap terlihat
+    let releasePreview!: () => void;
+    const previewDeferred = new Promise<void>((resolve) => { releasePreview = resolve; });
     await page.route('**/api/v1/knowledge/*/split-preview*', async (route) => {
-      await page.waitForTimeout(1500);
+      await previewDeferred;
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -126,19 +130,14 @@ test.describe('E2E Knowledge AI Segmentation (Pecah Materi)', () => {
       });
     });
 
-    // Klik tombol Pecah Materi
-    const splitBtn = page.locator('button[title*="Pecah Materi"]').first();
-    await expect(splitBtn).toBeVisible({ timeout: 5000 });
-    await splitBtn.click();
-
-    // Verifikasi dokumen sumber langsung tampil di modal
-    await expect(page.locator('text=Dokumen Sumber')).toBeVisible();
-    await expect(page.locator('p:has-text("Buku Panduan Zafi Properti Lengkap")').first()).toBeVisible();
-
-    // Verifikasi tombol "Jalankan di Latar Belakang" muncul
-    const bgBtn = page.locator('button:has-text("Jalankan di Latar Belakang")').first();
-    await expect(bgBtn).toBeVisible();
-    await bgBtn.click();
+    try {
+      await page.locator('button[title*="Pecah Materi"]').first().click();
+      await expect(page.locator('text=Dokumen Sumber')).toBeVisible();
+      await expect(page.locator('p:has-text("Buku Panduan Zafi Properti Lengkap")').first()).toBeVisible();
+      await page.getByTitle('Lanjutkan pekerjaan lain sambil proses berjalan di latar belakang').click();
+    } finally {
+      releasePreview();
+    }
 
     // Modal tertutup dan proses dialihkan ke background
     await expect(page.locator('text=Pecah Dokumen Menjadi Topik Mandiri (AI)')).not.toBeVisible();
@@ -152,7 +151,6 @@ test.describe('E2E Knowledge AI Segmentation (Pecah Materi)', () => {
     // Verifikasi modal verifikasi/pecah materi terbuka kembali
     await expect(page.locator('text=Pecah Dokumen Menjadi Topik Mandiri (AI)')).toBeVisible();
 
-    await page.unrouteAll({ behavior: 'ignoreErrors' });
   });
 
   test('User dapat memverifikasi dan memindahkan topik spesifik ke Knowledge Siteplan Cluster', async ({ page }) => {
@@ -225,7 +223,6 @@ test.describe('E2E Knowledge AI Segmentation (Pecah Materi)', () => {
 
     // Modal verifikasi tertutup setelah sukses
     await expect(page.locator('text=Verifikasi Pemindahan ke Siteplan Cluster')).not.toBeVisible();
-    await page.unrouteAll({ behavior: 'ignoreErrors' });
   });
 
   test('User dapat memverifikasi preview detail modal tanpa horizontal scrollbar dan memindahkan topik via Pecah Materi AI', async ({ page }) => {
@@ -304,7 +301,6 @@ test.describe('E2E Knowledge AI Segmentation (Pecah Materi)', () => {
 
     // Modal verifikasi tertutup
     await expect(page.locator('text=Verifikasi Pemindahan ke Siteplan Cluster')).not.toBeVisible();
-    await page.unrouteAll({ behavior: 'ignoreErrors' });
   });
 
   test('User memproses data nyata data_rindang.docx dengan pembagian topik modular dan modal konfirmasi akhir', async ({ page }) => {
@@ -430,6 +426,5 @@ test.describe('E2E Knowledge AI Segmentation (Pecah Materi)', () => {
 
     // Dialog tertutup sukses
     await expect(page.locator('text=Verifikasi Pemecahan Materi')).not.toBeVisible();
-    await page.unrouteAll({ behavior: 'ignoreErrors' });
   });
 });

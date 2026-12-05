@@ -126,8 +126,10 @@ export class FollowUpService {
       include: {
         contact: true,
         messages: {
+          where: { senderType: 'customer' },
           orderBy: { createdAt: 'desc' },
           take: 1,
+          select: { createdAt: true },
         },
       },
     });
@@ -158,8 +160,8 @@ export class FollowUpService {
         );
         if (lastFollowUpDate === undefined) return true;
         if (lastFollowUpDate === null) return false;
-        // ponytail: re-eligible if customer interacted after previous follow-up
-        return c.lastMessageAt > lastFollowUpDate;
+        const lastCustomerMessage = c.messages[0];
+        return !!lastCustomerMessage && lastCustomerMessage.createdAt > lastFollowUpDate;
       })
       .map((c) => ({
         contactId: c.contactId,
@@ -386,23 +388,40 @@ Bahasa: Indonesia. Maksimal 2 emoji. Tanpa markdown.`;
     }
   }
 
-  private isProcessing = false;
+  private readonly processing = new Map<
+    string,
+    Promise<{ processed: number; sent: number; errors: number }>
+  >();
+
+  private async getInstanceTenantId(instanceName: string) {
+    const instance = await this.prisma.whatsappInstance.findUnique({
+      where: { instanceName },
+      select: { tenantId: true },
+    });
+    return instance?.tenantId;
+  }
 
   async processFollowUps(instanceName?: string, tenantId?: string) {
-    if (this.isProcessing && process.env.NODE_ENV !== 'test') {
+    const targetTenantId = tenantId ?? (instanceName
+      ? await this.getInstanceTenantId(instanceName)
+      : undefined);
+    if (!targetTenantId) return { processed: 0, sent: 0, errors: 0 };
+    if (this.processing.has(targetTenantId)) {
       this.logger.warn(
         'Follow-up batch is already in progress, skipping duplicate concurrent run.',
       );
       return { processed: 0, sent: 0, errors: 0, busy: true };
     }
-    this.isProcessing = true;
+    const batch = this.runFollowUps(instanceName, targetTenantId);
+    this.processing.set(targetTenantId, batch);
     try {
-      const config = await this.getConfig(tenantId);
-      if (!config.isEnabled) {
-        this.logger.log('Follow-up is disabled, skipping');
-        return { processed: 0, sent: 0, errors: 0 };
-      }
+      return await batch;
+    } finally {
+      this.processing.delete(targetTenantId);
+    }
+  }
 
+  private async runFollowUps(instanceName: string | undefined, tenantId: string) {
       const inactiveContacts = await this.getInactiveContacts(
         instanceName,
         tenantId,
@@ -459,27 +478,26 @@ Bahasa: Indonesia. Maksimal 2 emoji. Tanpa markdown.`;
       }
 
       return { processed: inactiveContacts.length, sent, errors };
-    } finally {
-      this.isProcessing = false;
-    }
   }
 
-  private lastExecutedMinute: string = '';
+  private lastExecutedMinute?: number;
 
   // ponytail: runs every minute to match tenant's configured scheduleTime in Asia/Jakarta timezone
   @Cron('* * * * *')
   async scheduledFollowUp() {
+    const now = new Date();
+    const minute = Math.floor(now.getTime() / 60000);
     const nowWib = new Intl.DateTimeFormat('id-ID', {
       timeZone: 'Asia/Jakarta',
       hour: '2-digit',
       minute: '2-digit',
       hour12: false,
     })
-      .format(new Date())
+      .format(now)
       .replace('.', ':');
 
-    if (this.lastExecutedMinute === nowWib) return;
-    this.lastExecutedMinute = nowWib;
+    if (this.lastExecutedMinute === minute) return;
+    this.lastExecutedMinute = minute;
 
     const activeConfigs = await this.prisma.followUpConfig.findMany({
       where: {
@@ -488,12 +506,17 @@ Bahasa: Indonesia. Maksimal 2 emoji. Tanpa markdown.`;
       },
     });
 
-    for (const config of activeConfigs) {
-      this.logger.log(
-        `[Scheduled Follow-Up WIB ${nowWib}] Menjalankan untuk tenant: ${config.tenantId}`,
-      );
-      await this.processFollowUps(undefined, config.tenantId);
-    }
+    await Promise.all(activeConfigs.map(async ({ tenantId }) => {
+      try {
+        for (let batch = this.processing.get(tenantId); batch; batch = this.processing.get(tenantId)) {
+          await batch.catch(() => undefined);
+        }
+        this.logger.log(`[Scheduled Follow-Up WIB ${nowWib}] Menjalankan untuk tenant: ${tenantId}`);
+        await this.processFollowUps(undefined, tenantId);
+      } catch (error) {
+        this.logger.error(`Scheduled follow-up failed for tenant ${tenantId}: ${error.message}`);
+      }
+    }));
   }
 
   private async buildCsInstanceWhere(tenantId?: string): Promise<any> {
@@ -555,29 +578,29 @@ Bahasa: Indonesia. Maksimal 2 emoji. Tanpa markdown.`;
 
   async manualTrigger(instanceName?: string, tenantId?: string) {
     this.logger.log('Manual follow-up triggered');
-    // ponytail: validasi trigger manual antrean (eksklusif Silver ke atas)
-    const targetTenantId =
-      tenantId ||
-      (
-        await Promise.resolve(this.prisma.tenant?.findFirst?.()).catch(
-          () => null,
-        )
-      )?.id;
-    if (targetTenantId) {
-      const tenant = await Promise.resolve(
-        this.prisma.tenant?.findUnique?.({ where: { id: targetTenantId } }),
-      ).catch(() => null);
-      if (
-        tenant &&
-        (tenant.metadata as any)?.plan &&
-        !isFeatureAllowed(tenant.metadata, 'manualFollowUp')
-      ) {
-        throw new BadRequestException(
-          'Fitur antrean follow-up manual & trigger sekarang eksklusif untuk paket Silver ke atas.',
-        );
-      }
+    if (!tenantId && !instanceName) {
+      throw new BadRequestException('Tenant follow-up wajib ditentukan.');
     }
-    return this.processFollowUps(instanceName, tenantId);
+
+    const targetTenantId = tenantId ?? await this.getInstanceTenantId(instanceName!);
+    if (!targetTenantId) {
+      throw new BadRequestException('Tenant untuk instance follow-up tidak ditemukan.');
+    }
+    if (!(await this.canTriggerManually(targetTenantId))) {
+      throw new BadRequestException(
+        'Fitur antrean follow-up manual & trigger sekarang eksklusif untuk paket Silver ke atas.',
+      );
+    }
+    return this.processFollowUps(instanceName, targetTenantId);
+  }
+
+  private async canTriggerManually(tenantId: string) {
+    const tenant = await this.prisma.tenant.findUnique({
+      where: { id: tenantId },
+      select: { metadata: true },
+    });
+    return !!tenant && (!(tenant.metadata as any)?.plan ||
+      isFeatureAllowed(tenant.metadata, 'manualFollowUp'));
   }
 
   // Tambah kontak baru ke antrean follow-up

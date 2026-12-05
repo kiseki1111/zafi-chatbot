@@ -31,6 +31,7 @@ describe('FollowUpService', () => {
       upsert: jest.fn(),
     },
     whatsappInstance: {
+      findUnique: jest.fn(),
       findMany: jest.fn(),
     },
     contact: {
@@ -221,6 +222,33 @@ describe('FollowUpService', () => {
       const res = await service.manualTrigger(undefined, 't-dev');
       expect(res).toBeDefined();
     });
+
+    it('resolves the tenant from the selected instance for an unscoped admin trigger', async () => {
+      mockPrisma.whatsappInstance.findUnique.mockResolvedValueOnce({ tenantId: 'tenant-selected' });
+      mockPrisma.tenant.findUnique.mockResolvedValueOnce({ metadata: { plan: 'silver' } });
+      const batches = jest.spyOn(service, 'processFollowUps')
+        .mockResolvedValue({ processed: 0, sent: 0, errors: 0 });
+
+      await service.manualTrigger('session-wa');
+
+      expect(mockPrisma.tenant.findUnique).toHaveBeenCalledWith({
+        where: { id: 'tenant-selected' },
+        select: { metadata: true },
+      });
+      expect(batches).toHaveBeenCalledWith('session-wa', 'tenant-selected');
+    });
+
+    it('menolak manual trigger tanpa tenant dan tidak memproses antrean global', async () => {
+      const batches = jest.spyOn(service, 'processFollowUps');
+
+      await expect(service.manualTrigger()).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+
+      expect(mockPrisma.followUpConfig.findMany).not.toHaveBeenCalled();
+      expect(batches).not.toHaveBeenCalled();
+      expect(mockWaha.sendMessage).not.toHaveBeenCalled();
+    });
   });
 
   describe('getInactiveContacts', () => {
@@ -261,6 +289,48 @@ describe('FollowUpService', () => {
 
       const result = await service.getInactiveContacts(undefined, 'tenant-1');
       expect(result.length).toBe(0);
+    });
+
+    it('requires a strictly newer inbound message even if bot activity advanced lastMessageAt', async () => {
+      mockPrisma.followUpConfig.findUnique.mockResolvedValue({
+        isEnabled: true,
+        inactivityHours: 24,
+      });
+      const followUpAt = new Date('2026-01-01T01:00:00Z');
+      const outboundAt = new Date('2026-01-01T01:01:00Z');
+      const records = [
+        ['no-inbound', []],
+        ['before', [{ createdAt: new Date('2026-01-01T00:59:00Z') }]],
+        ['same-time', [{ createdAt: followUpAt }]],
+        ['replied', [{ createdAt: new Date('2026-01-01T01:02:00Z') }]],
+      ] as const;
+      mockPrisma.conversation.findMany.mockResolvedValue(records.map(([contactId, messages]) => ({
+        contactId,
+        instanceName: 'session-wa',
+        lastMessageAt: outboundAt,
+        messages,
+      })));
+      mockPrisma.followUp.findMany.mockResolvedValue(records.map(([contactId]) => ({
+        contactId,
+        instanceName: 'session-wa',
+        followedUpAt: followUpAt,
+      })));
+
+      const result = await service.getInactiveContacts(undefined, 'tenant-1');
+
+      expect(result.map((entry) => entry.contactId)).toEqual(['replied']);
+      expect(mockPrisma.conversation.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          include: expect.objectContaining({
+            messages: {
+              where: { senderType: 'customer' },
+              orderBy: { createdAt: 'desc' },
+              take: 1,
+              select: { createdAt: true },
+            },
+          }),
+        }),
+      );
     });
 
     it('harus mengizinkan re-follow-up jika pelanggan merespons chat setelah follow-up sebelumnya', async () => {
@@ -386,6 +456,8 @@ describe('FollowUpService', () => {
   });
 
   describe('scheduledFollowUp', () => {
+    afterEach(() => jest.useRealTimers());
+
     it('harus mengecek kecocokan waktu WIB Asia/Jakarta dengan scheduleTime tenant', async () => {
       const nowWib = new Intl.DateTimeFormat('id-ID', {
         timeZone: 'Asia/Jakarta',
@@ -415,6 +487,41 @@ describe('FollowUpService', () => {
         where: { isEnabled: true, scheduleTime: nowWib },
       });
       expect(processSpy).toHaveBeenCalledWith(undefined, 'tenant-wib');
+    });
+
+    it('lets other tenants run while a manual batch is active and runs a pending schedule for that tenant after its manual batch', async () => {
+      jest.useFakeTimers({ now: new Date('2026-01-01T02:00:00Z') });
+      let finishFirstBatch!: (contacts: []) => void;
+      const firstBatch = new Promise<[]>((resolve) => { finishFirstBatch = resolve; });
+      const batches = jest.spyOn(service, 'getInactiveContacts')
+        .mockImplementationOnce(() => firstBatch)
+        .mockResolvedValue([]);
+      mockPrisma.followUpConfig.findMany.mockResolvedValueOnce([
+        { tenantId: 'tenant-1' },
+        { tenantId: 'tenant-2' },
+      ]);
+
+      const manual = service.processFollowUps('session-wa', 'tenant-1');
+      await expect(service.processFollowUps(undefined, 'tenant-1')).resolves.toMatchObject({
+        busy: true,
+      });
+      const scheduled = service.scheduledFollowUp();
+      await Promise.resolve();
+      await service.scheduledFollowUp(); // Same minute must not enqueue another run.
+      expect(batches.mock.calls).toEqual([
+        ['session-wa', 'tenant-1'],
+        [undefined, 'tenant-2'],
+      ]);
+      expect(mockPrisma.followUpConfig.findMany).toHaveBeenCalledTimes(1);
+
+      finishFirstBatch([]);
+      await Promise.all([manual, scheduled]);
+
+      expect(batches.mock.calls).toEqual([
+        ['session-wa', 'tenant-1'],
+        [undefined, 'tenant-2'],
+        [undefined, 'tenant-1'],
+      ]);
     });
   });
 

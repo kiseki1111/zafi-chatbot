@@ -9,7 +9,7 @@ import { DashboardShell } from "@/components/dashboard/dashboard-shell";
 import { NoSubscriptionModal } from "@/components/auth/no-subscription-modal";
 
 export default function Home() {
-  const { user, isAuthenticated, authView, logout } = useAuthStore();
+  const { user, isAuthenticated, authView } = useAuthStore();
   const { theme } = useAppStore();
   const [mounted, setMounted] = useState(false);
 
@@ -17,22 +17,47 @@ export default function Home() {
     setMounted(true);
   }, []);
 
-  // ponytail: access_token JWT cuma hidup 15 menit tapi tidak ada apapun yang memanggil
-  // /api/v1/auth/refresh -- tanpa ini, SSE & semua API gagal 401 setelah 15 menit meski user
-  // masih aktif. Refresh token dibaca backend dari httpOnly cookie, jadi fetch ini tidak perlu body.
+  // Recover expired access tokens transparently, then clear stale persisted login state.
   useEffect(() => {
-    if (!isAuthenticated) return;
-    const silentRefresh = async () => {
-      try {
-        const res = await fetch('/api/v1/auth/refresh', { method: 'POST' });
-        if (!res.ok) logout();
-      } catch {
-        // Jaringan putus sesaat bukan alasan logout -- coba lagi di interval berikutnya.
+    const originalFetch = window.fetch.bind(window);
+    let refreshPromise: Promise<Response> | null = null;
+
+    window.fetch = async (input, init) => {
+      const session = useAuthStore.getState();
+      if (!session.isAuthenticated || session.isDemoSession) return originalFetch(input, init);
+
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      const isAuthRequest = ["/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/auth/refresh"].includes(url.pathname);
+      const response = await originalFetch(request.clone());
+
+      if (response.status !== 401 || url.origin !== window.location.origin || !url.pathname.startsWith("/api/v1/") || isAuthRequest) {
+        return response;
       }
+      if (useAuthStore.getState().user !== session.user) return response;
+
+      refreshPromise ??= originalFetch("/api/v1/auth/refresh", { method: "POST" }).finally(() => {
+        refreshPromise = null;
+      });
+      try {
+        const refreshed = await refreshPromise;
+        if (useAuthStore.getState().user !== session.user) return response;
+        if (refreshed.ok) {
+          const retry = await originalFetch(request.clone());
+          if (retry.status !== 401) return retry;
+        } else if (refreshed.status !== 401) {
+          return response;
+        }
+      } catch {
+        // A temporary network failure should not erase the persisted account.
+        return response;
+      }
+
+      if (useAuthStore.getState().user === session.user) session.logout();
+      return response;
     };
-    const interval = window.setInterval(silentRefresh, 10 * 60 * 1000);
-    return () => window.clearInterval(interval);
-  }, [isAuthenticated, logout]);
+    return () => { window.fetch = originalFetch; };
+  }, []);
 
   useEffect(() => {
     const root = document.documentElement;

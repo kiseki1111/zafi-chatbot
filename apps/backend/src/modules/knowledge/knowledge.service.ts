@@ -4,8 +4,10 @@ import {
   Optional,
   Logger,
   BadRequestException,
+  ConflictException,
   NotFoundException,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../core/prisma/prisma.service';
 import {
   OPENAI_CLIENT,
@@ -749,87 +751,83 @@ Format respon WAJIB berupa JSON valid:
       );
     }
 
-    const item = await this.findOne(id, tenantId); // Validasi kepemilikan
-
-    const knowledgeTopics = topics.filter(
-      (t) => t.target !== 'siteplan' || !t.targetGroupId,
-    );
-    const siteplanTopics = topics.filter(
-      (t) => t.target === 'siteplan' && t.targetGroupId,
-    );
-
-    // 1. Simpan topik-topik yang ditujukan ke Knowledge Base
-    const createdKnowledgeItems = await Promise.all(
-      knowledgeTopics.map((t) =>
-        this.prisma.knowledgeBase.create({
-          data: {
-            tenantId,
-            content: t.content,
-            metadata: {
-              title: t.title,
-              type: 'text',
-              splitFrom: id,
-              splitFromTitle: item.title,
-            },
-          },
-        }),
-      ),
-    );
-
-    // 2. Simpan topik-topik yang ditujukan langsung ke Siteplan Cluster
-    for (const st of siteplanTopics) {
-      const group = await this.prisma.resourceGroup.findFirst({
-        where: { id: st.targetGroupId, tenantId },
-      });
-      if (group) {
-        let existingList: any[] = [];
-        if (group.description) {
-          try {
-            const raw = group.description.trim();
-            if (raw.startsWith('[')) {
-              const parsed = JSON.parse(raw);
-              if (Array.isArray(parsed)) existingList = parsed;
-            } else {
-              existingList = [
-                {
-                  id: 'k-init',
-                  title: 'Informasi Cluster',
-                  category: 'Umum',
-                  content: raw,
-                },
-              ];
-            }
-          } catch {
-            existingList = [
-              {
-                id: 'k-init',
-                title: 'Informasi Cluster',
-                category: 'Umum',
-                content: group.description,
-              },
-            ];
-          }
-        }
-        existingList.push({
-          id: 'k-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
-          title: st.title.trim(),
-          category: st.targetCategory || 'Spesifikasi Bangunan',
-          content: st.content.trim(),
-          updatedAt: new Date().toISOString().slice(0, 10),
-        });
-        await this.prisma.resourceGroup.update({
-          where: { id: group.id },
-          data: { description: JSON.stringify(existingList) },
-        });
+    for (const topic of topics) {
+      if (
+        typeof topic?.title !== 'string' || !topic.title.trim() ||
+        typeof topic.content !== 'string' || !topic.content.trim() ||
+        (topic.target !== undefined && topic.target !== 'knowledge' && topic.target !== 'siteplan')
+      ) {
+        throw new BadRequestException('Judul, konten, atau tujuan topik tidak valid');
+      }
+      if (topic.target === 'siteplan' &&
+        (typeof topic.targetGroupId !== 'string' || !topic.targetGroupId.trim())
+      ) {
+        throw new BadRequestException('Cluster tujuan wajib dipilih');
       }
     }
+    const knowledgeTopics = topics.filter((t) => t.target !== 'siteplan');
+    const siteplanTopics = topics.filter((t) => t.target === 'siteplan');
+    const destinationIds = [...new Set(siteplanTopics.map((t) => t.targetGroupId!))];
 
-    // 3. Hapus dokumen lama jika keepOriginal false
-    if (!keepOriginal) {
-      await this.prisma.knowledgeBase.deleteMany({
-        where: { id, tenantId },
-      });
-    }
+    const createdKnowledgeItems = await this.prisma.$transaction(
+      async (tx) => {
+        const source = await tx.knowledgeBase.findFirst({ where: { id, tenantId } });
+        if (!source) throw new NotFoundException('Knowledge not found');
+
+        const destinations = destinationIds.length
+          ? await tx.resourceGroup.findMany({
+              where: { id: { in: destinationIds }, tenantId },
+              select: { id: true, description: true },
+            })
+          : [];
+        if (destinations.length !== destinationIds.length) {
+          throw new NotFoundException('Cluster tujuan tidak ditemukan');
+        }
+        const descriptions = new Map(
+          destinations.map((group) => [group.id, this.clusterKnowledge(group.description)]),
+        );
+
+        const items = await Promise.all(knowledgeTopics.map((topic) =>
+          tx.knowledgeBase.create({
+            data: {
+              tenantId,
+              content: topic.content,
+              metadata: {
+                title: topic.title,
+                type: 'text',
+                splitFrom: id,
+                splitFromTitle: (source.metadata as any)?.title || 'Untitled',
+              },
+            },
+          }),
+        ));
+        for (const topic of siteplanTopics) {
+          descriptions.get(topic.targetGroupId!)!.push({
+            id: 'k-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+            title: topic.title.trim(),
+            category: topic.targetCategory || 'Spesifikasi Bangunan',
+            content: topic.content.trim(),
+            updatedAt: new Date().toISOString().slice(0, 10),
+          });
+        }
+        for (const [groupId, items] of descriptions) {
+          await tx.resourceGroup.update({
+            where: { id: groupId, tenantId },
+            data: { description: JSON.stringify(items) },
+          });
+        }
+        if (!keepOriginal) {
+          await tx.knowledgeBase.deleteMany({ where: { id, tenantId } });
+        }
+        return items;
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    ).catch((error) => {
+      if (error?.code === 'P2034') {
+        throw new ConflictException('Materi berubah saat pemecahan. Silakan ulangi.');
+      }
+      throw error;
+    });
 
     // 4. Sync vector knowledge di background
     this.dataAgentService
@@ -851,6 +849,23 @@ Format respon WAJIB berupa JSON valid:
         createdAt: ci.createdAt,
       })),
     };
+  }
+
+  private clusterKnowledge(description: string | null): any[] {
+    if (!description) return [];
+    const raw = description.trim();
+    if (raw.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      } catch {}
+    }
+    return [{
+      id: 'k-init',
+      title: 'Informasi Cluster',
+      category: 'Umum',
+      content: raw,
+    }];
   }
 
   /**
@@ -877,34 +892,7 @@ Format respon WAJIB berupa JSON valid:
       throw new NotFoundException('Cluster / Perumahan tidak ditemukan');
     }
 
-    let existingList: any[] = [];
-    if (group.description) {
-      try {
-        const raw = group.description.trim();
-        if (raw.startsWith('[')) {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed)) existingList = parsed;
-        } else {
-          existingList = [
-            {
-              id: 'k-init',
-              title: 'Informasi Cluster',
-              category: 'Umum',
-              content: raw,
-            },
-          ];
-        }
-      } catch {
-        existingList = [
-          {
-            id: 'k-init',
-            title: 'Informasi Cluster',
-            category: 'Umum',
-            content: group.description,
-          },
-        ];
-      }
-    }
+    const existingList = this.clusterKnowledge(group.description);
 
     const newKnowledgeItem = {
       id: 'k-' + Date.now(),

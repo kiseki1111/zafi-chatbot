@@ -365,6 +365,50 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
       expect(axios.post).toHaveBeenCalledTimes(1); // Only verify, no duplicate link-tenant
     });
 
+    it('A-06b: Login setelah upgrade saat Console masih chatbotTenantId=null -> retry link-tenant ke Console', async () => {
+      (axios.post as jest.Mock)
+        .mockResolvedValueOnce({
+          data: {
+            valid: true,
+            entitled: true,
+            customerId: 'cust-free',
+            customerName: 'Toko Coba',
+            chatbotTenantId: null,
+          },
+        })
+        .mockResolvedValueOnce({ data: { linked: true } });
+      mockPrisma.user.findUnique.mockResolvedValueOnce({
+        id: 'u-coba',
+        email: 'coba@test.com',
+        tenantId: 'tenant-coba',
+        tenant: { id: 'tenant-coba', consoleCustomerId: 'cust-free', metadata: {} },
+      });
+      mockPrisma.tenant.findUnique.mockResolvedValueOnce({ id: 'tenant-coba', metadata: {} });
+      mockPrisma.user.upsert.mockResolvedValueOnce({
+        id: 'u-coba',
+        email: 'coba@test.com',
+        name: 'coba',
+        role: 'manager',
+        tenantId: 'tenant-coba',
+        tenant: { id: 'tenant-coba', metadata: {} },
+      });
+
+      const res = await service.login(
+        { email: 'coba@test.com', passwordPlain: 'pass' },
+        '127.0.0.1',
+        'jest-ua',
+      );
+
+      expect(res.user.hasSubscription).toBe(true);
+      expect(res.user.tenantId).toBe('tenant-coba');
+      expect(axios.post).toHaveBeenNthCalledWith(
+        2,
+        'http://console.local/api/integration/v1/sso/link-tenant',
+        { customerId: 'cust-free', chatbotTenantId: 'tenant-coba' },
+        expect.any(Object),
+      );
+    });
+
     it('A-07: Superadmin login via akun lokal (tanpa CONSOLE_SSO_KEY) -> berhasil, hasSubscription=true', async () => {
       (mockConfigService.get as jest.Mock).mockImplementation((key: string, d?: any) =>
         key === 'CONSOLE_SSO_KEY' ? undefined : baseConfigGet(key, d),

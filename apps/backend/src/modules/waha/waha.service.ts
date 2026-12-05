@@ -279,13 +279,55 @@ export class WahaService implements OnApplicationBootstrap {
     }
   }
 
+  private sessionWebhooks() {
+    const configuredUrl =
+      process.env.WEBHOOK_URL || this.configService.get<string>('WEBHOOK_URL');
+    const internalUrl = 'http://backend:3030/api/v1/waha/webhook';
+    const webhookPath = '/api/v1/waha/webhook';
+    const trustedUrls = new Set([internalUrl]);
+    if (configuredUrl?.trim()) {
+      const url = new URL(configuredUrl.trim());
+      url.pathname =
+        url.pathname.replace(/\/$/, '').replace(/\/api\/(?:v1\/)?waha\/webhook$/, '') +
+        webhookPath;
+      url.hash = '';
+      trustedUrls.add(url.toString());
+    }
+
+    const secret =
+      process.env.WAHA_WEBHOOK_SECRET ||
+      this.configService.get<string>('WAHA_WEBHOOK_SECRET');
+
+    return Array.from(trustedUrls, (url) => ({
+      url,
+      events: [
+        'message',
+        'message.any',
+        'session.status',
+        'call.received',
+        'presence.update',
+      ],
+      retries: { delaySeconds: 5, attempts: 3, policy: 'fixed' },
+      ...(secret
+        ? { customHeaders: [{ name: 'X-Webhook-Secret', value: secret }] }
+        : {}),
+    }));
+  }
+
+  private sessionWithoutConfig(data: any) {
+    if (!data || typeof data !== 'object') return data;
+    // WAHA includes webhook credentials in session configuration.
+    const { config, ...session } = data;
+    return session;
+  }
+
   async startSession(
     sessionName: string,
-    webhookUrls?: string | string[],
     channelAccountId?: string,
     tenantId?: string,
   ): Promise<any> {
     try {
+      const webhooks = this.sessionWebhooks();
       // Selalu upsert ke database agar sesi selalu tercatat
       // Verify tenantId exists if provided
       let validTenantId: string | undefined = tenantId;
@@ -322,77 +364,17 @@ export class WahaService implements OnApplicationBootstrap {
         this.configService.get<string>('WAHA_ENGINE') ||
         process.env.WAHA_ENGINE ||
         'NOWEB';
-      const payload: any = {
+      const payload = {
         name: sessionName,
         engine,
-      };
-
-      if (webhookUrls) {
-        const urls = Array.isArray(webhookUrls) ? webhookUrls : [webhookUrls];
-        const formattedUrls = Array.from(
-          new Set(
-            urls.map((url) => {
-              let finalUrl = url.trim().replace(/\/$/, '');
-              // Bersihkan variasi path webhook agar tidak terjadi duplikasi
-              finalUrl = finalUrl
-                .replace(/\/api\/waha\/webhook/g, '')
-                .replace(/\/api\/v1\/waha\/webhook/g, '');
-              finalUrl = `${finalUrl}/api/v1/waha/webhook`;
-              return finalUrl;
-            }),
-          ),
-        );
-
-        const webhookSecret =
-          process.env.WAHA_WEBHOOK_SECRET ||
-          this.configService.get<string>('WAHA_WEBHOOK_SECRET');
-
-        payload.config = {
-          webhooks: formattedUrls.map((url) => {
-            const webhookItem: any = {
-              url: url, // SECURITY: jangan kirim secret via query param (bocor ke log/proxy)
-              events: [
-                'message',
-                'message.any',
-                'session.status',
-                'call.received',
-                'presence.update',
-              ],
-              retries: {
-                delaySeconds: 5,
-                attempts: 3,
-                policy: 'fixed',
-              },
-            };
-
-            if (webhookSecret) {
-              // Kirim secret via custom header saja — tidak pernah via query param
-              webhookItem.customHeaders = [
-                { name: 'X-Webhook-Secret', value: webhookSecret },
-              ];
-            }
-
-            return webhookItem;
-          }),
-        };
-      }
-
-      // Add NOWEB specific configuration to ensure messages are captured
-      payload.config = payload.config || {};
-      payload.config.noweb = {
-        markOnline: false,
-        store: {
-          enabled: true,
-          fullSync: false, // Disable fullSync because personal WA history is too large
+        config: {
+          webhooks,
+          noweb: {
+            markOnline: false,
+            store: { enabled: true, fullSync: false },
+          },
+          ignore: { status: true, groups: true, channels: true, broadcast: true },
         },
-      };
-
-      // Ignore status, groups, channels, and broadcast so WAHA only emits direct messages
-      payload.config.ignore = {
-        status: true,
-        groups: true,
-        channels: true,
-        broadcast: true,
       };
 
       const response = await axios.post(
@@ -400,7 +382,7 @@ export class WahaService implements OnApplicationBootstrap {
         payload,
         { headers: this.getHeaders() },
       );
-      return response.data;
+      return this.sessionWithoutConfig(response.data);
     } catch (error) {
       this.logger.error(
         `Failed to start session ${sessionName}`,
@@ -553,7 +535,7 @@ export class WahaService implements OnApplicationBootstrap {
           const profileName = ws.me?.pushName || instance.profileName || null;
 
           return {
-            ...ws,
+            ...this.sessionWithoutConfig(ws),
             instanceName: ws.name,
             phone: cleanPhone,
             rawPhone,
@@ -590,7 +572,7 @@ export class WahaService implements OnApplicationBootstrap {
         `${this.baseUrl}/api/sessions/${sessionName}`,
         { headers: this.getHeaders(), timeout: 2000 },
       );
-      return response.data;
+      return this.sessionWithoutConfig(response.data);
     } catch {
       try {
         const db = await this.prisma.whatsappInstance.findUnique({
@@ -1613,26 +1595,28 @@ export class WahaService implements OnApplicationBootstrap {
   }
 
   async restartSession(sessionName: string): Promise<any> {
-    try {
-      const response = await axios.post(
-        `${this.baseUrl}/api/sessions/${sessionName}/restart`,
-        {},
-        { headers: this.getHeaders() },
-      );
-      return response.data;
-    } catch {
-      await this.stopSession(sessionName).catch(() => null);
-      // ponytail: start ulang harus tetap mendaftarkan webhook, kalau tidak pesan masuk tidak terkirim
-      const inst = await this.prisma.whatsappInstance
-        .findUnique({ where: { instanceName: sessionName } })
-        .catch(() => null);
-      const urls = [
-        inst?.webhookUrl,
-        process.env.WEBHOOK_URL,
-        'http://backend:3030/api/v1/waha/webhook',
-      ].filter(Boolean) as string[];
-      return this.startSession(sessionName, urls);
+    const url = `${this.baseUrl}/api/sessions/${encodeURIComponent(sessionName)}`;
+    const requestConfig = { headers: this.getHeaders(), timeout: 15000 };
+    const current = await axios.get(url, requestConfig).catch((error) => {
+      if (error.response?.status === 404) return null;
+      throw error;
+    });
+    if (!current) return this.startSession(sessionName);
+
+    const updated = await axios.put(
+      url,
+      {
+        name: sessionName,
+        config: { ...current.data?.config, webhooks: this.sessionWebhooks() },
+      },
+      requestConfig,
+    );
+    // WAHA restarts running sessions after a configuration update.
+    if (current.data?.status !== 'STOPPED') {
+      return this.sessionWithoutConfig(updated.data);
     }
+    const started = await axios.post(`${url}/start`, {}, requestConfig);
+    return this.sessionWithoutConfig(started.data);
   }
 
   async stopSession(sessionName: string): Promise<any> {
@@ -1642,7 +1626,7 @@ export class WahaService implements OnApplicationBootstrap {
         { name: sessionName },
         { headers: this.getHeaders() },
       );
-      return response.data;
+      return this.sessionWithoutConfig(response.data);
     } catch (error) {
       this.logger.error(`Failed to stop session ${sessionName}`, error.message);
       throw error;
@@ -1656,7 +1640,7 @@ export class WahaService implements OnApplicationBootstrap {
         { name: sessionName },
         { headers: this.getHeaders() },
       );
-      return response.data;
+      return this.sessionWithoutConfig(response.data);
     } catch (error) {
       this.logger.error(
         `Failed to logout session ${sessionName}`,
@@ -1673,7 +1657,7 @@ export class WahaService implements OnApplicationBootstrap {
         `${this.baseUrl}/api/sessions/${sessionName}`,
         { headers: this.getHeaders(), timeout: 10000 },
       );
-      return response.data;
+      return this.sessionWithoutConfig(response.data);
     } catch (error) {
       this.logger.warn(
         `Failed to delete WAHA session ${sessionName}: ${error.message}`,

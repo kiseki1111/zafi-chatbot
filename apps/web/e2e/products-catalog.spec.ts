@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { mockModuleApi } from './module-fixtures';
 
 test.describe('E2E Katalog Produk & Multi-SKU Variasi (Shopee Style)', () => {
   const MOCK_PRODUCTS = [
@@ -8,13 +9,13 @@ test.describe('E2E Katalog Produk & Multi-SKU Variasi (Shopee Style)', () => {
       category: "Pakaian Pria",
       price: 135000,
       stock: 42,
-      imageUrl: "https://images.unsplash.com/photo-1598033129183-c4f50c736f10?w=500",
+      imageUrl: "/logo-icon.svg?product=depan",
       description:
         "Kemeja flanel lengan panjang premium bahan katun wol halus yang sangat nyaman digunakan seharian penuh di ruangan ber-AC maupun luar ruangan. Kemeja ini memiliki jahitan ganda yang sangat rapi dan tahan lama, cocok dipadukan dengan celana chino maupun jeans casual.",
       attributes: {
         images: [
-          "https://images.unsplash.com/photo-1598033129183-c4f50c736f10?w=500",
-          "https://images.unsplash.com/photo-1602810318383-e386cc2a3ccf?w=500",
+          "/logo-icon.svg?product=depan",
+          "/logo-icon.svg?product=belakang",
         ],
         hasVariations: true,
         variationType: "Ukuran & Warna",
@@ -60,36 +61,37 @@ test.describe('E2E Katalog Produk & Multi-SKU Variasi (Shopee Style)', () => {
   }
 
   test.beforeEach(async ({ page }) => {
+    await mockModuleApi(page);
+
     // 1. Mock API products
-    await page.route('**/api/v1/tenant/*/products*', async (route) => {
-      const method = route.request().method();
-      if (method === 'GET') {
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify(MOCK_PRODUCTS),
-        });
-      } else if (method === 'POST') {
-        const postData = JSON.parse(route.request().postData() || '{}');
-        await route.fulfill({
-          status: 201,
-          contentType: 'application/json',
-          body: JSON.stringify({
-            data: {
-              id: `prod-created-${Date.now()}`,
-              name: postData.name || 'Produk Baru',
-              category: postData.category || 'General',
-              price: postData.price || 10000,
-              stock: postData.stock || 5,
-              description: postData.description || '',
-              attributes: postData.attributes || {},
-              createdAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString(),
-            },
-          }),
-        });
+    let products = [...MOCK_PRODUCTS];
+    await page.route('**/api/v1/tenant/*/products', async (route) => {
+      const request = route.request();
+      if (request.method() === 'GET') {
+        await route.fulfill({ json: { data: products } });
+      } else if (request.method() === 'POST') {
+        const created = { ...request.postDataJSON(), id: 'prod-created' };
+        products = [created, ...products];
+        await route.fulfill({ status: 201, json: { data: created } });
       } else {
-        await route.fulfill({ status: 200, body: JSON.stringify({ success: true }) });
+        await route.fallback();
+      }
+    });
+    await page.route('**/api/v1/tenant/*/products/*', async (route) => {
+      const request = route.request();
+      const id = new URL(request.url()).pathname.split('/').at(-1);
+      const product = products.find((item) => item.id === id);
+      if (!product) {
+        await route.fallback();
+      } else if (request.method() === 'PATCH') {
+        const updated = { ...product, ...request.postDataJSON(), id };
+        products = products.map((item) => item.id === id ? updated : item);
+        await route.fulfill({ json: { data: updated } });
+      } else if (request.method() === 'DELETE') {
+        products = products.filter((item) => item.id !== id);
+        await route.fulfill({ json: { success: true } });
+      } else {
+        await route.fallback();
       }
     });
 
@@ -109,7 +111,7 @@ test.describe('E2E Katalog Produk & Multi-SKU Variasi (Shopee Style)', () => {
                   id: "g1",
                   name: "Katalog Depan Kemeja",
                   description: "Foto katalog resolusi tinggi",
-                  url: "https://images.unsplash.com/photo-1598033129183-c4f50c736f10?w=500",
+                  url: "/logo-icon.svg?product=depan",
                   type: "image",
                 },
               ],
@@ -233,6 +235,34 @@ test.describe('E2E Katalog Produk & Multi-SKU Variasi (Shopee Style)', () => {
     await page.locator('button:has-text("Tambah Produk Baru")').click();
     await expect(page.locator('text=Foto Produk (Bisa > 1 Foto)')).toBeVisible();
     await expect(page.locator('text=Video Demo Produk (Opsional)')).toBeVisible();
+    const uploaded: string[] = [];
+    await page.route('**/api/v1/tenant/*/products/upload', async (route) => {
+      const request = route.request();
+      expect(request.method()).toBe('POST');
+      expect(request.headers()['content-type']).toMatch(/^multipart\/form-data; boundary=/);
+      const filename = request.postDataBuffer()?.toString().match(/filename="([^"]+)"/)?.[1];
+      if (!filename) {
+        await route.fulfill({ status: 400, json: { message: 'File tidak ditemukan' } });
+        return;
+      }
+      uploaded.push(filename);
+      await route.fulfill({ json: { data: { url: `/e2e-media/${filename}` } } });
+    });
+    await page.route('**/e2e-media/*', (route) => route.fulfill({ status: 204 }));
+    const pixel = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jWskAAAAASUVORK5CYII=',
+      'base64',
+    );
+    await page.locator('input[type="file"][accept="image/*"]').setInputFiles([
+      { name: 'depan.png', mimeType: 'image/png', buffer: pixel },
+      { name: 'belakang.png', mimeType: 'image/png', buffer: pixel },
+    ]);
+    await expect(page.getByText('2 foto terpilih')).toBeVisible();
+    await page.locator('input[type="file"][accept^="video/mp4"]').setInputFiles({
+      name: 'demo.mp4', mimeType: 'video/mp4', buffer: Buffer.from('mock media upload'),
+    });
+    await expect(page.getByPlaceholder('Atau input URL video (.mp4)...')).toHaveValue('/e2e-media/demo.mp4');
+    expect(uploaded.sort()).toEqual(['belakang.png', 'demo.mp4', 'depan.png']);
 
     // Tutup modal form
     await page.locator('[role="dialog"] button:has-text("Batal")').click();
@@ -267,6 +297,7 @@ test.describe('E2E Katalog Produk & Multi-SKU Variasi (Shopee Style)', () => {
     // Modal tertutup & toast sukses (operasi background, UI tidak blocking)
     await expect(page.locator('[role="dialog"]')).toHaveCount(0);
     await expect(page.getByText('Produk baru berhasil ditambahkan!')).toBeVisible();
+    await expect(page.getByRole('row', { name: /Produk E2E Baru.*250\.000\.000/ })).toBeVisible();
   });
 
   test('7. Edit Produk: form ter-prefill, harga tampil terformat, PATCH payload price number', async ({ page }) => {
@@ -299,6 +330,7 @@ test.describe('E2E Katalog Produk & Multi-SKU Variasi (Shopee Style)', () => {
     expect(body.price).toBe(90000);
     expect(typeof body.price).toBe('number');
     expect(body.name).toBe('Kopi Arabika Gayo Natural 250gr');
+    await expect(row.getByText('Rp 90.000')).toBeVisible();
   });
 
   test('8. Hapus Produk: ConfirmDialog muncul, batal tidak menghapus, konfirmasi kirim DELETE', async ({ page }) => {
@@ -321,12 +353,14 @@ test.describe('E2E Katalog Produk & Multi-SKU Variasi (Shopee Style)', () => {
     // Konfirmasi: DELETE terkirim & toast sukses
     await deleteBtn.click();
     await expect(page.locator('text=Hapus Produk Ini?')).toBeVisible();
-    const delReqPromise = page.waitForRequest((r) => r.method() === 'DELETE' && r.url().includes('/products/'));
+    const delResponse = page.waitForResponse((r) =>
+      r.request().method() === 'DELETE' && r.url().endsWith('/products/prod-e2e-3'));
     await page.locator('[role="alertdialog"] button:has-text("Ya, Hapus Produk")').click();
 
     // ConfirmDialog tertutup = aksi ter-trigger (sinyal durable, tidak race dgn toast)
     await expect(page.locator('[role="alertdialog"]')).toHaveCount(0);
-    await delReqPromise;
+    expect((await delResponse).ok()).toBe(true);
+    await expect(row).toHaveCount(0);
   });
 
   test('9. Variasi: tambah & hapus pilihan variasi, total stok footer dihitung ulang', async ({ page }) => {
@@ -366,13 +400,13 @@ test.describe('E2E Katalog Produk & Multi-SKU Variasi (Shopee Style)', () => {
     await expect(page.locator('text=0 foto terpilih')).toBeVisible();
 
     // URL valid → masuk daftar + input deskripsi muncul
-    await urlInput.fill('https://example.com/produk.jpg');
+    await urlInput.fill('/logo-icon.svg');
     await addBtn.click();
     await expect(page.locator('text=1 foto terpilih')).toBeVisible();
     await expect(page.locator('input[placeholder*="Deskripsi foto"]')).toBeVisible();
   });
 
-  test('11. Empty state pencarian tanpa hasil & fetch gagal tidak merusak UI (fallback demo)', async ({ page }) => {
+  test('11. Empty state pencarian dan katalog tetap tampil saat refresh gagal', async ({ page }) => {
     // Pencarian tanpa hasil → empty state dengan CTA
     const searchInput = page.locator('input[placeholder*="Cari nama produk"]').first();
     await searchInput.fill('produk-yang-tidak-ada-xyz');
@@ -383,7 +417,7 @@ test.describe('E2E Katalog Produk & Multi-SKU Variasi (Shopee Style)', () => {
     await searchInput.fill('');
     await expect(page.locator('text=Kemeja Flanel Casual Premium')).toBeVisible();
 
-    // Fetch gagal (500) → mode demo fallback ke mock, halaman tetap utuh
+    // Kegagalan refresh dilaporkan dan katalog yang sudah dimuat tetap tampil.
     await page.route('**/api/v1/tenant/*/products*', async (route) => {
       if (route.request().method() === 'GET') {
         await route.fulfill({ status: 500, contentType: 'application/json', body: '{"message":"boom"}' });
@@ -391,9 +425,14 @@ test.describe('E2E Katalog Produk & Multi-SKU Variasi (Shopee Style)', () => {
         await route.fallback();
       }
     });
-    await page.locator('button:has-text("Refresh")').click();
+    const [refresh] = await Promise.all([
+      page.waitForResponse((r) => r.request().method() === 'GET' && r.url().endsWith('/products')),
+      page.getByRole('button', { name: 'Refresh' }).click(),
+    ]);
+    expect(refresh.status()).toBe(500);
     await expect(page.locator('h1:has-text("Katalog & Stok Produk")')).toBeVisible();
-    await expect(page.locator('text=Kemeja Flanel Casual Premium')).toBeVisible();
+    await expect(page.getByText('Gagal memuat katalog produk dari server')).toBeVisible();
+    await expect(page.getByText('Tumbler Stainless Steel 500ml', { exact: true })).toBeVisible();
   });
 
   test('12. Filter Kategori + Pencarian kombinasi real-time', async ({ page }) => {

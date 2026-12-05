@@ -246,7 +246,6 @@ describe('Tier Phase 1: Validasi Kapasitas Riil & Soft-Limit 110%', () => {
 
       expect(mockWaha.startSession).toHaveBeenCalledWith(
         'sesi-wa-silver-2',
-        expect.any(Array),
         undefined,
         't-silver',
       );
