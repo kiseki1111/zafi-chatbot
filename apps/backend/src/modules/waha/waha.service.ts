@@ -16,9 +16,13 @@ export class WahaService implements OnApplicationBootstrap {
   private readonly reconcileChains = new Map<string, Promise<any>>();
 
   private formatSafeSendError(error: any): string {
-    const status = error?.response?.status;
-    const code =
-      error?.code || error?.response?.data?.code || error?.response?.data?.error;
+    const rawStatus = error?.response?.status;
+    const status =
+      typeof rawStatus === 'number' && Number.isFinite(rawStatus)
+        ? rawStatus
+        : undefined;
+    const rawCode = typeof error?.code === 'string' ? error.code.trim() : '';
+    const code = /^[A-Z0-9_.-]{1,64}$/i.test(rawCode) ? rawCode : '';
     let responseLen = 0;
     if (error?.response?.data !== undefined) {
       try {
@@ -32,11 +36,8 @@ export class WahaService implements OnApplicationBootstrap {
     }
     const parts = [
       status !== undefined ? `status=${status}` : null,
-      code ? `code=${String(code).slice(0, 64)}` : null,
+      code ? `code=${code}` : null,
       responseLen > 0 ? `responseLen=${responseLen}` : null,
-      !status && error?.message
-        ? `msg=${String(error.message).slice(0, 120)}`
-        : null,
     ].filter(Boolean);
     return parts.join(' ') || 'unknown error';
   }

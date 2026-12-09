@@ -601,22 +601,38 @@ describe('WahaService - Unit Tests (Features 1, 2, 6)', () => {
       expect(convStore.has('conv-only-1')).toBe(true);
     });
 
-    it('sendMessage failure tidak menulis raw error.response.data atau teks pesan ke log', async () => {
+    it('sendMessage failure tidak menulis response.data.error, error.message, atau raw payload ke log', async () => {
       const errorSpy = jest.spyOn(Logger.prototype, 'error');
       const secretChatText = 'RAHASIA_CHAT_PELANGGAN_778899';
+      const secretRespErr = 'SECRET_UPSTREAM_DATA_ERROR_1122';
+      const secretErrMsg = 'SECRET_ERROR_MESSAGE_3344';
 
       mockedAxios.post.mockImplementation(async (url: string) => {
         if (String(url).includes('/api/sendText')) {
           throw {
-            message: 'Request failed with status code 502',
+            message: secretErrMsg,
             code: 'ERR_BAD_RESPONSE',
             response: {
               status: 502,
               data: {
-                error: 'WAHA_SESSION_BROKEN',
+                error: secretRespErr,
                 echoPayload: { text: secretChatText },
               },
             },
+          };
+        }
+        return { data: { success: true } };
+      });
+
+      await expect(
+        service.sendMessage('cs-1', '628123456789@c.us', secretChatText),
+      ).rejects.toBeDefined();
+
+      // Uji juga error jaringan tanpa HTTP status dan tanpa error.code
+      mockedAxios.post.mockImplementation(async (url: string) => {
+        if (String(url).includes('/api/sendText')) {
+          throw {
+            message: secretErrMsg,
           };
         }
         return { data: { success: true } };
@@ -630,7 +646,10 @@ describe('WahaService - Unit Tests (Features 1, 2, 6)', () => {
       expect(errorLogs).toContain('status=502');
       expect(errorLogs).toContain('code=ERR_BAD_RESPONSE');
       expect(errorLogs).toContain('responseLen=');
+      expect(errorLogs).toContain('unknown error');
       expect(errorLogs).not.toContain(secretChatText);
+      expect(errorLogs).not.toContain(secretRespErr);
+      expect(errorLogs).not.toContain(secretErrMsg);
       expect(errorLogs).not.toContain('echoPayload');
       errorSpy.mockRestore();
     });
