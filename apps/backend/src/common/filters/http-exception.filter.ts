@@ -17,7 +17,11 @@ function sanitizePayload(body: any): string {
   try {
     const clone: Record<string, any> = { ...body };
     for (const key of Object.keys(clone)) {
-      if (/pass|secret|token|auth|key|credit/i.test(key)) {
+      if (
+        /pass|secret|token|auth|key|credit|body|text|caption|content|payload|media/i.test(
+          key,
+        )
+      ) {
         clone[key] = '***';
       }
     }

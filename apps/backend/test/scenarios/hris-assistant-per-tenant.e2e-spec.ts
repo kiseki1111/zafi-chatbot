@@ -80,6 +80,7 @@ describe('E2E: Per-Tenant WAHA Personal Assistant (asisten-*) & HRIS Chat', () =
 
     const res = await request(app.getHttpServer())
       .post('/api/v1/waha/webhook')
+      .set('x-webhook-secret', 'rahasia_waha_webhook_super_aman_789!')
       .send({
         event: 'message',
         session: 'asisten-tenanta',
@@ -110,6 +111,7 @@ describe('E2E: Per-Tenant WAHA Personal Assistant (asisten-*) & HRIS Chat', () =
 
     const res = await request(app.getHttpServer())
       .post('/api/v1/waha/webhook')
+      .set('x-webhook-secret', 'rahasia_waha_webhook_super_aman_789!')
       .send({
         event: 'message',
         session: 'asisten-tanpa-tenant',
@@ -135,6 +137,7 @@ describe('E2E: Per-Tenant WAHA Personal Assistant (asisten-*) & HRIS Chat', () =
 
     const res = await request(app.getHttpServer())
       .post('/api/v1/waha/webhook')
+      .set('x-webhook-secret', 'rahasia_waha_webhook_super_aman_789!')
       .send({
         event: 'message',
         session: 'toko-alam',

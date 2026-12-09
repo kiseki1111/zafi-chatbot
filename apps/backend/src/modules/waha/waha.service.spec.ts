@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { WahaService } from './waha.service';
 import { ConfigService } from '@nestjs/config';
@@ -17,21 +18,41 @@ describe('WahaService - Unit Tests (Features 1, 2, 6)', () => {
     ),
   };
 
-  const mockPrismaService = {
+  const mockPrismaService: any = {
     whatsappInstance: {
       findUnique: jest.fn(),
       upsert: jest.fn(),
       findMany: jest.fn(),
       update: jest.fn(),
+      updateMany: jest.fn(),
+      delete: jest.fn(),
     },
     tenant: {
       findFirst: jest.fn(),
+      findUnique: jest.fn(),
+    },
+    conversation: {
+      findMany: jest.fn().mockResolvedValue([]),
+      findUnique: jest.fn(),
+      update: jest.fn(),
+      delete: jest.fn(),
+    },
+    message: {
+      findMany: jest.fn().mockResolvedValue([]),
+      updateMany: jest.fn(),
+    },
+    webhookLog: {
+      findFirst: jest.fn().mockResolvedValue(null),
+    },
+    followUp: {
+      findMany: jest.fn().mockResolvedValue([]),
     },
   };
 
   beforeEach(async () => {
     jest.clearAllMocks();
     mockPrismaService.whatsappInstance.update.mockResolvedValue({});
+    mockPrismaService.whatsappInstance.updateMany.mockResolvedValue({ count: 0 });
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -395,6 +416,130 @@ describe('WahaService - Unit Tests (Features 1, 2, 6)', () => {
       const res = await service.getMediaStreamOrBuffer('../../../etc/passwd');
       expect(res).toBeNull();
       expect(mockedAxios.get).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Connection Hardening: Disconnect, Delete, Privacy Logs & Same-Tenant Reconciliation', () => {
+    it('logoutSession mempertahankan row WhatsappInstance dan hanya mengubah status ke STOPPED', async () => {
+      mockedAxios.post.mockResolvedValueOnce({ data: { name: 'cs-1', status: 'STOPPED' } });
+      mockPrismaService.whatsappInstance.updateMany.mockResolvedValueOnce({ count: 1 });
+
+      const res = await service.logoutSession('cs-1');
+
+      expect(res).toEqual({ name: 'cs-1', status: 'STOPPED' });
+      expect(mockPrismaService.whatsappInstance.delete).not.toHaveBeenCalled();
+      expect(mockPrismaService.whatsappInstance.updateMany).toHaveBeenCalledWith({
+        where: { instanceName: 'cs-1' },
+        data: { status: 'STOPPED', qrCode: null },
+      });
+    });
+
+    it('deleteSession mengabaikan 404 WAHA namun melempar error saat WAHA gagal (500/ECONNREFUSED)', async () => {
+      mockedAxios.delete.mockRejectedValueOnce({ response: { status: 404 }, message: 'Not Found' });
+      const res404 = await service.deleteSession('cs-gone');
+      expect(res404).toEqual({ deleted: true, notFoundInWaha: true });
+
+      mockedAxios.delete.mockRejectedValueOnce({ response: { status: 500 }, message: 'WAHA Internal Error' });
+      await expect(service.deleteSession('cs-1')).rejects.toMatchObject({
+        message: 'WAHA Internal Error',
+      });
+    });
+
+    it('getSessions mempertahankan nomor telepon saat sesi STOPPED dan menyertakan ringkasan webhook terakhir', async () => {
+      const webhookTs = new Date('2026-12-09T10:00:00.000Z');
+      mockedAxios.get.mockResolvedValueOnce({
+        data: [{ name: 'cs-1', status: 'STOPPED' }],
+      });
+      mockPrismaService.whatsappInstance.findUnique.mockResolvedValueOnce({
+        id: 'inst-1',
+        instanceName: 'cs-1',
+        tenantId: 'tenant-1',
+        phone: '628111222333',
+        profileName: 'Toko Satu',
+        status: 'WORKING',
+      });
+      mockPrismaService.whatsappInstance.update.mockImplementationOnce(async ({ data }: any) => ({
+        id: 'inst-1',
+        instanceName: 'cs-1',
+        tenantId: 'tenant-1',
+        phone: '628111222333',
+        profileName: 'Toko Satu',
+        ...data,
+      }));
+      mockPrismaService.whatsappInstance.updateMany.mockResolvedValueOnce({ count: 0 });
+      mockPrismaService.webhookLog.findFirst.mockResolvedValueOnce({
+        event: 'session.status',
+        createdAt: webhookTs,
+      });
+
+      const list = await service.getSessions('tenant-1');
+
+      expect(mockPrismaService.whatsappInstance.update).toHaveBeenCalledWith({
+        where: { instanceName: 'cs-1' },
+        data: { status: 'STOPPED' },
+      });
+      expect(list[0]).toMatchObject({
+        instanceName: 'cs-1',
+        phone: '628111222333',
+        lastWebhookEvent: 'session.status',
+        lastWebhookAt: webhookTs,
+      });
+    });
+
+    it('sendMessage tidak menulis isi pesan ke log aplikasi', async () => {
+      const logSpy = jest.spyOn(Logger.prototype, 'log');
+      const secretMsg = 'KODE_OTP_RAHASIA_445566';
+      mockedAxios.post.mockResolvedValue({
+        data: { id: 'wamid-10', body: secretMsg },
+      });
+
+      await service.sendMessage('cs-1', '628123456789@c.us', secretMsg);
+
+      const logs = logSpy.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(logs).not.toContain(secretMsg);
+      logSpy.mockRestore();
+    });
+
+    it('reconcileSameTenantHistory memindahkan percakapan ke sesi baru di tenant sama dan mengisolasi tenant lain', async () => {
+      mockPrismaService.whatsappInstance.findUnique.mockResolvedValueOnce({
+        instanceName: 'cs-baru',
+        tenantId: 'tenant-A',
+        phone: '628111000999',
+        status: 'WORKING',
+      });
+      mockPrismaService.whatsappInstance.findMany.mockResolvedValueOnce([
+        {
+          instanceName: 'cs-lama',
+          tenantId: 'tenant-A',
+          phone: '628111000999',
+          status: 'STOPPED',
+        },
+        {
+          instanceName: 'asisten-tenanta',
+          tenantId: 'tenant-A',
+          phone: '628111000999',
+          status: 'STOPPED',
+        },
+        {
+          instanceName: 'cs-tenant-b',
+          tenantId: 'tenant-B',
+          phone: '628111000999',
+          status: 'STOPPED',
+        },
+      ]);
+      mockPrismaService.conversation.findMany.mockResolvedValueOnce([
+        { id: 'conv-old-1', instanceName: 'cs-lama', contactId: 'c-1', lastMessageAt: new Date() },
+      ]);
+      mockPrismaService.conversation.findUnique.mockResolvedValueOnce(null);
+      mockPrismaService.conversation.update.mockResolvedValueOnce({});
+
+      const result = await service.reconcileSameTenantHistory('cs-baru', '628111000999@c.us');
+
+      expect(result).toEqual({ reconciled: 1, sourceInstances: ['cs-lama'] });
+      expect(mockPrismaService.conversation.update).toHaveBeenCalledWith({
+        where: { id: 'conv-old-1' },
+        data: { instanceName: 'cs-baru' },
+      });
     });
   });
 });

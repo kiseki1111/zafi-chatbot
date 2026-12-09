@@ -11,7 +11,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { toast } from "sonner";
-import { Bot, Save, Smartphone, ShieldCheck, ShieldAlert, Loader2, Plus, Trash2, QrCode, Palette, Wrench, Settings, Users, Sparkles, CheckCircle2, Compass, RefreshCw, Clock } from "lucide-react";
+import { Bot, Save, Smartphone, ShieldCheck, ShieldAlert, Loader2, Plus, Trash2, QrCode, Palette, Wrench, Settings, Users, Sparkles, CheckCircle2, Compass, RefreshCw, Clock, LogOut, AlertTriangle, Activity } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAuthStore } from "@/lib/auth-store";
 import { cn } from "@/lib/utils";
@@ -20,8 +20,44 @@ import { OnboardingWizardDialog } from "@/components/modules/onboarding/onboardi
 import { useMenuGuide } from "@/lib/use-menu-guide";
 import { MenuGuideBanner } from "@/components/dashboard/menu-guide-banner";
 
+const MAX_STATUS_POLL_MS = 180_000;
+const MAX_QR_AUTO_REFRESHES = 3;
+
+function formatLastWebhookLabel(lastWebhookAt?: string | null, lastWebhookEvent?: string | null): string {
+  if (!lastWebhookAt) return "Belum ada webhook masuk";
+  const dt = new Date(lastWebhookAt);
+  if (Number.isNaN(dt.getTime())) return "Belum ada webhook masuk";
+  const diffSec = Math.max(0, Math.floor((Date.now() - dt.getTime()) / 1000));
+  let timeText: string;
+  if (diffSec < 60) {
+    timeText = `${diffSec} dtk lalu`;
+  } else if (diffSec < 3600) {
+    timeText = `${Math.floor(diffSec / 60)} mnt lalu`;
+  } else {
+    timeText = dt.toLocaleString("id-ID", {
+      day: "2-digit",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+  return `Webhook terakhir: ${lastWebhookEvent || "event"} · ${timeText}`;
+}
+
 export function SettingsPage({ defaultTab = "bot_cs" }: { defaultTab?: string }) {
-  const [activeTab, setActiveTab] = React.useState(defaultTab);
+  const { user } = useAuthStore();
+  const userRole = (user?.role || "").toLowerCase();
+  const canViewAssistantTab =
+    userRole === "superadmin" || userRole === "manager" || userRole === "administrator";
+  const [activeTab, setActiveTab] = React.useState(
+    defaultTab === "bot_asisten" && !canViewAssistantTab ? "bot_cs" : defaultTab
+  );
+
+  React.useEffect(() => {
+    if (!canViewAssistantTab && activeTab === "bot_asisten") {
+      setActiveTab("bot_cs");
+    }
+  }, [canViewAssistantTab, activeTab]);
 
   React.useEffect(() => {
     if (typeof window !== "undefined") {
@@ -34,11 +70,13 @@ export function SettingsPage({ defaultTab = "bot_cs" }: { defaultTab?: string })
         asisten_wa: "bot_asisten",
       };
       const resolved = tabParam ? legacy[tabParam] || tabParam : null;
-      if (resolved === "bot_cs" || resolved === "bot_asisten" || resolved === "warna") {
+      if (resolved === "bot_cs" || resolved === "warna") {
         setActiveTab(resolved);
+      } else if (resolved === "bot_asisten") {
+        setActiveTab(canViewAssistantTab ? "bot_asisten" : "bot_cs");
       }
     }
-  }, []);
+  }, [canViewAssistantTab]);
 
   return (
     <div className="space-y-4">
@@ -53,15 +91,22 @@ export function SettingsPage({ defaultTab = "bot_cs" }: { defaultTab?: string })
       </div>
 
       <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">
-        <TabsList className="grid w-full grid-cols-3 h-10 p-1 bg-muted/60 rounded-xl border border-border/50 max-w-2xl overflow-x-auto">
+        <TabsList
+          className={cn(
+            "grid w-full h-10 p-1 bg-muted/60 rounded-xl border border-border/50 max-w-2xl overflow-x-auto",
+            canViewAssistantTab ? "grid-cols-3" : "grid-cols-2"
+          )}
+        >
           <TabsTrigger value="bot_cs" className="text-xs font-semibold gap-1.5 rounded-lg py-1.5 data-[state=active]:bg-card data-[state=active]:shadow-xs whitespace-nowrap">
             <Bot className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
             <span>Bot CS</span>
           </TabsTrigger>
-          <TabsTrigger value="bot_asisten" className="text-xs font-semibold gap-1.5 rounded-lg py-1.5 data-[state=active]:bg-card data-[state=active]:shadow-xs whitespace-nowrap">
-            <QrCode className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
-            <span>Bot Asisten</span>
-          </TabsTrigger>
+          {canViewAssistantTab && (
+            <TabsTrigger value="bot_asisten" className="text-xs font-semibold gap-1.5 rounded-lg py-1.5 data-[state=active]:bg-card data-[state=active]:shadow-xs whitespace-nowrap">
+              <QrCode className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+              <span>Bot Asisten</span>
+            </TabsTrigger>
+          )}
           <TabsTrigger value="warna" className="text-xs font-semibold gap-1.5 rounded-lg py-1.5 data-[state=active]:bg-card data-[state=active]:shadow-xs whitespace-nowrap">
             <Palette className="h-3.5 w-3.5 shrink-0 text-amber-600" />
             <span>Tampilan</span>
@@ -72,9 +117,11 @@ export function SettingsPage({ defaultTab = "bot_cs" }: { defaultTab?: string })
           <BotSettingsTab />
           <KoneksiWATab />
         </TabsContent>
-        <TabsContent value="bot_asisten">
-          <KoneksiAsistenWATab />
-        </TabsContent>
+        {canViewAssistantTab && (
+          <TabsContent value="bot_asisten">
+            <KoneksiAsistenWATab />
+          </TabsContent>
+        )}
         <TabsContent value="warna">
           <WarnaWebsiteTab />
         </TabsContent>
@@ -535,10 +582,22 @@ function KoneksiWATab() {
   const [newName, setNewName] = React.useState("");
   const [isAddLoading, setIsAddLoading] = React.useState(false);
 
-  // Delete confirmation dialog
+  // Routine disconnect confirmation dialog (preserves WhatsappInstance & chat history)
+  const [isDisconnectOpen, setIsDisconnectOpen] = React.useState(false);
+  const [nameToDisconnect, setNameToDisconnect] = React.useState<string | null>(null);
+  const [isDisconnectLoading, setIsDisconnectLoading] = React.useState(false);
+
+  // Permanent delete confirmation dialog (deletes WhatsappInstance + all Conversation/Message history)
   const [isDeleteOpen, setIsDeleteOpen] = React.useState(false);
   const [nameToDelete, setNameToDelete] = React.useState<string | null>(null);
+  const [deleteConfirmed, setDeleteConfirmed] = React.useState(false);
   const [isDeleteLoading, setIsDeleteLoading] = React.useState(false);
+
+  const qrOpenRef = React.useRef(false);
+  const qrRefreshCountRef = React.useRef(0);
+  React.useEffect(() => {
+    qrOpenRef.current = Boolean(qrCodeData);
+  }, [qrCodeData]);
 
   const fetchInstances = async () => {
     setLoading(true);
@@ -546,6 +605,10 @@ function KoneksiWATab() {
       // Filter per tenant untuk isolasi sesi antar akun
       const query = user?.tenantId && user.role !== 'superadmin' ? `?tenantId=${user.tenantId}` : '';
       const res = await fetch(`/api/v1/waha/instances/db${query}`);
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.message || `HTTP ${res.status}`);
+      }
       const data = await res.json();
       const list = Array.isArray(data?.data) ? data.data : (Array.isArray(data) ? data : []);
       // ponytail: pisahkan sesi khusus asisten internal (`asisten-*`) agar tidak tercampur di tab Bot CS
@@ -561,16 +624,43 @@ function KoneksiWATab() {
     fetchInstances();
   }, [user?.tenantId, user?.role]);
 
-  // Polling status koneksi WhatsApp saat QR aktif atau saat modal ditutup di latar belakang
+  // Bounded polling status koneksi WhatsApp (berhenti saat WORKING, error otorisasi, atau batas 3 menit)
   React.useEffect(() => {
     if (!connectingSession) return;
 
     let isMounted = true;
+    let consecutiveErrors = 0;
+    const deadline = Date.now() + MAX_STATUS_POLL_MS;
+
     const interval = setInterval(async () => {
+      if (Date.now() >= deadline) {
+        clearInterval(interval);
+        if (!isMounted) return;
+        setConnectingSession(null);
+        toast.info("Pemindaian QR berakhir karena batas waktu.", {
+          description: "Klik Scan QR ulang jika ingin menyambungkan nomor WhatsApp.",
+        });
+        return;
+      }
+      if (typeof document !== "undefined" && document.hidden) {
+        return;
+      }
       try {
         const res = await fetch(`/api/v1/waha/instances/${connectingSession}/status`);
-        if (res.status === 403) { clearInterval(interval); return; }
-        if (!res.ok) return;
+        if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 429) {
+          clearInterval(interval);
+          if (isMounted) setConnectingSession(null);
+          return;
+        }
+        if (!res.ok) {
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 5) {
+            clearInterval(interval);
+            if (isMounted) setConnectingSession(null);
+          }
+          return;
+        }
+        consecutiveErrors = 0;
         const data = await res.json();
         const status = (data?.status || "").toUpperCase();
 
@@ -581,16 +671,13 @@ function KoneksiWATab() {
           const phone = (data?.me?.id || data?.phone || "").replace(/@(c\.us|s\.whatsapp\.net)$/i, "");
           const profileName = data?.me?.pushName || data?.profileName || "";
 
-          // Simpan data sesi yang berhasil connect
           setConnectedSession({
             id: connectingSession,
             phone,
             name: profileName,
           });
 
-          // Jika modal SUDAH DITUTUP oleh user saat proses scan berlangsung:
-          // Munculkan toast notifikasi keberhasilan di layar
-          if (!qrCodeData) {
+          if (!qrOpenRef.current) {
             toast.success("WhatsApp Berhasil Terhubung", {
               description: `Nomor WhatsApp ${phone ? "(+" + phone + ")" : ""} pada sesi "${connectingSession}" sudah aktif dan siap melayani pelanggan.`,
               duration: 7000,
@@ -600,16 +687,20 @@ function KoneksiWATab() {
           setConnectingSession(null);
           fetchInstances();
         }
-      } catch (err) {
-        // silent polling catch
+      } catch {
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) {
+          clearInterval(interval);
+          if (isMounted) setConnectingSession(null);
+        }
       }
-    }, 2500);
+    }, 3000);
 
     return () => {
       isMounted = false;
       clearInterval(interval);
     };
-  }, [connectingSession, qrCodeData]);
+  }, [connectingSession]);
 
   // ponytail: QR WAHA butuh waktu boot, jadi poll beberapa kali hingga siap (bukan minta user klik 2x)
   const fetchQrWithRetry = async (sessionName: string, attempts = 15, delayMs = 1500) => {
@@ -617,7 +708,9 @@ function KoneksiWATab() {
     setQrError(null);
     for (let i = 0; i < attempts; i++) {
       try {
-        const res = await fetch(`/api/v1/waha/instances/${sessionName}/qr`);
+        const res = await fetch(`/api/v1/waha/instances/${sessionName}/qr`, {
+          cache: "no-store",
+        });
         if (res.ok) {
           const blob = await res.blob();
           const url = URL.createObjectURL(blob);
@@ -629,6 +722,9 @@ function KoneksiWATab() {
           setQrLoading(false);
           return;
         }
+        if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 429) {
+          break;
+        }
       } catch {
         // teruskan retry
       }
@@ -638,7 +734,7 @@ function KoneksiWATab() {
     setQrError("QR belum tersedia. Pastikan server WAHA aktif, lalu coba muat ulang.");
   };
 
-  // ponytail: countdown QR 60 detik, otomatis minta QR baru saat kedaluwarsa
+  // ponytail: countdown QR 60 detik, otomatis minta QR baru maksimal MAX_QR_AUTO_REFRESHES kali
   React.useEffect(() => {
     if (!qrExpiresAt || !qrSession) return;
     const tick = () => {
@@ -646,7 +742,16 @@ function KoneksiWATab() {
       setQrCountdown(remaining);
       if (remaining === 0) {
         setQrExpiresAt(null);
-        fetchQrWithRetry(qrSession, 5, 1200);
+        if (qrRefreshCountRef.current < MAX_QR_AUTO_REFRESHES) {
+          qrRefreshCountRef.current += 1;
+          fetchQrWithRetry(qrSession, 5, 1200);
+        } else {
+          setQrCodeData((prev) => {
+            if (prev?.url) URL.revokeObjectURL(prev.url);
+            return null;
+          });
+          setQrError("QR kedaluwarsa. Klik Muat Ulang QR untuk mencoba lagi.");
+        }
       }
     };
     tick();
@@ -657,15 +762,20 @@ function KoneksiWATab() {
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) return;
+    const sessionName = newName.trim().replace(/\s+/g, '-').toLowerCase();
+    if (sessionName.startsWith('asisten-')) {
+      toast.error("Nama sesi Chatbot CS tidak boleh diawali 'asisten-'. Gunakan tab Bot Asisten untuk sesi PA.");
+      return;
+    }
     setIsAddLoading(true);
     try {
-      const sessionName = newName.trim().replace(/\s+/g, '-').toLowerCase();
       const res = await fetch('/api/v1/waha/instances', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: sessionName,
           tenantId: user?.tenantId,
+          purpose: 'cs',
         })
       });
       if (!res.ok) {
@@ -676,8 +786,12 @@ function KoneksiWATab() {
       setNewName("");
       fetchInstances();
       // ponytail: langsung buka modal QR dalam mode loading, QR diisi otomatis saat ready
+      qrRefreshCountRef.current = 0;
       setConnectedSession(null);
-      setQrCodeData(null);
+      setQrCodeData((prev) => {
+        if (prev?.url) URL.revokeObjectURL(prev.url);
+        return null;
+      });
       setQrExpiresAt(null);
       setQrError(null);
       setQrSession(sessionName);
@@ -690,33 +804,81 @@ function KoneksiWATab() {
     }
   };
 
+  const handleDisconnect = async () => {
+    if (!nameToDisconnect) return;
+    setIsDisconnectLoading(true);
+    try {
+      const res = await fetch(`/api/v1/waha/instances/${nameToDisconnect}/logout`, {
+        method: 'POST',
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.message || 'Gagal memutuskan koneksi WhatsApp');
+      }
+      toast.success("Koneksi WhatsApp diputuskan", {
+        description: `Sesi "${nameToDisconnect}" dinonaktifkan. Seluruh riwayat chat tetap tersimpan dan dapat ditautkan ulang via Scan QR.`,
+      });
+      setIsDisconnectOpen(false);
+      setNameToDisconnect(null);
+      if (connectingSession === nameToDisconnect) {
+        setConnectingSession(null);
+      }
+      fetchInstances();
+    } catch (err: any) {
+      toast.error(err?.message || "Gagal memutuskan koneksi WhatsApp");
+    } finally {
+      setIsDisconnectLoading(false);
+    }
+  };
+
   const handleDelete = async () => {
-    if (!nameToDelete) return;
+    if (!nameToDelete || !deleteConfirmed) return;
     setIsDeleteLoading(true);
     try {
-      await fetch(`/api/v1/waha/instances/${nameToDelete}/logout`, { method: 'POST' }).catch(() => {});
       const query = user?.tenantId && user.role !== 'superadmin' ? `?tenantId=${user.tenantId}` : '';
-      await fetch(`/api/v1/waha/instances/${nameToDelete}${query}`, { method: 'DELETE' });
-      toast.success("Chatbot berhasil dihapus");
+      const res = await fetch(`/api/v1/waha/instances/${nameToDelete}${query}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.message || 'Gagal menghapus chatbot secara permanen');
+      }
+      toast.success("Chatbot dan riwayat chat sesi ini berhasil dihapus permanen");
       setIsDeleteOpen(false);
       setNameToDelete(null);
+      setDeleteConfirmed(false);
+      if (connectingSession === nameToDelete) {
+        setConnectingSession(null);
+      }
       fetchInstances();
-    } catch (e) {
-      toast.error("Gagal menghapus chatbot");
+    } catch (err: any) {
+      toast.error(err?.message || "Gagal menghapus chatbot");
     } finally {
       setIsDeleteLoading(false);
     }
   };
 
-  const handleScanQR = (sessionName: string) => {
+  const handleScanQR = async (sessionName: string) => {
     const inst = instances.find((i) => i.instanceName === sessionName);
     // ponytail: sesi FAILED/STOPPED tidak punya QR aktif, restart dulu agar WAHA masuk mode SCAN_QR
     if (inst && inst.status !== "WORKING") {
-      fetch(`/api/v1/waha/instances/${sessionName}/restart`, { method: "POST" }).catch(() => null);
+      try {
+        const res = await fetch(`/api/v1/waha/instances/${sessionName}/restart`, { method: "POST" });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          toast.error(err?.message || "Gagal menyiapkan sesi untuk Scan QR");
+          return;
+        }
+      } catch {
+        toast.error("Gagal menghubungi server untuk menyiapkan QR");
+        return;
+      }
     }
+    qrRefreshCountRef.current = 0;
     setConnectingSession(sessionName);
     setConnectedSession(null);
-    setQrCodeData(null);
+    setQrCodeData((prev) => {
+      if (prev?.url) URL.revokeObjectURL(prev.url);
+      return null;
+    });
     setQrExpiresAt(null);
     setQrError(null);
     setQrSession(sessionName);
@@ -806,24 +968,48 @@ function KoneksiWATab() {
                       </span>
                     </div>
                     {instance.phone && <p className="text-xs text-muted-foreground mt-0.5">{String(instance.phone).replace(/@(c\.us|s\.whatsapp\.net)$/i, "")}</p>}
+                    <p
+                      className="text-[11px] text-muted-foreground mt-0.5 flex items-center gap-1"
+                      title={instance.lastWebhookAt ? new Date(instance.lastWebhookAt).toLocaleString("id-ID") : undefined}
+                    >
+                      <Activity className="h-3 w-3 shrink-0 text-emerald-600/80" />
+                      <span>{formatLastWebhookLabel(instance.lastWebhookAt, instance.lastWebhookEvent)}</span>
+                    </p>
                   </div>
                 </div>
 
                 <div className="flex items-center gap-2">
-                  {instance.status !== 'WORKING' && (
+                  {instance.status === 'WORKING' || instance.status === 'CONNECTED' ? (
+                    <Button
+                      onClick={() => {
+                        setNameToDisconnect(instance.instanceName);
+                        setIsDisconnectOpen(true);
+                      }}
+                      variant="outline"
+                      size="sm"
+                      className="h-8 text-xs border-amber-200 text-amber-700 hover:bg-amber-50 font-medium"
+                    >
+                      <LogOut className="h-3 w-3 mr-1.5" /> Putuskan
+                    </Button>
+                  ) : (
                     <Button
                       onClick={() => handleScanQR(instance.instanceName)}
                       variant="outline"
                       size="sm"
                       className="h-8 text-xs border-slate-200 hover:bg-slate-50 font-medium"
                     >
-                      <QrCode className="h-3 w-3 mr-1.5" /> Scan QR
+                      <QrCode className="h-3 w-3 mr-1.5" /> {instance.phone ? 'Sambungkan Ulang' : 'Scan QR'}
                     </Button>
                   )}
                   <Button
-                    onClick={() => { setNameToDelete(instance.instanceName); setIsDeleteOpen(true); }}
+                    onClick={() => {
+                      setNameToDelete(instance.instanceName);
+                      setDeleteConfirmed(false);
+                      setIsDeleteOpen(true);
+                    }}
                     variant="outline"
                     size="icon"
+                    title="Hapus permanen beserta riwayat chat"
                     className="h-8 w-8 text-rose-500 border-rose-200 hover:bg-rose-50 hover:text-rose-600"
                   >
                     <Trash2 className="h-4 w-4" />
@@ -846,6 +1032,38 @@ function KoneksiWATab() {
               </DialogDescription>
             </DialogHeader>
             <div className="grid gap-4 py-4">
+              {instances.some((i) => i.status !== 'WORKING' && i.status !== 'CONNECTED') && (
+                <div className="rounded-lg border border-amber-300 bg-amber-50/80 dark:bg-amber-950/30 p-3 text-xs space-y-2">
+                  <div className="flex items-start gap-2 text-amber-800 dark:text-amber-300 font-medium">
+                    <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span>
+                      Sesi lama yang terputus ditemukan. Sambungkan ulang sesi lama agar riwayat chat tetap menyatu.
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {instances
+                      .filter((i) => i.status !== 'WORKING' && i.status !== 'CONNECTED')
+                      .map((offline) => (
+                        <Button
+                          key={offline.instanceName}
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 text-[11px] bg-white dark:bg-background border-amber-400 text-amber-900 dark:text-amber-200"
+                          onClick={() => {
+                            setIsAddOpen(false);
+                            setNewName("");
+                            handleScanQR(offline.instanceName);
+                          }}
+                        >
+                          <QrCode className="h-3 w-3 mr-1" />
+                          Sambungkan {offline.instanceName}
+                          {offline.phone ? ` (+${String(offline.phone).replace(/@(c\.us|s\.whatsapp\.net)$/i, "")})` : ""}
+                        </Button>
+                      ))}
+                  </div>
+                </div>
+              )}
               <div className="space-y-2">
                 <Label htmlFor="botName">Nama Chatbot (tanpa spasi)</Label>
                 <Input
@@ -855,7 +1073,7 @@ function KoneksiWATab() {
                   placeholder="Contoh: zafi-cs-1"
                   autoFocus
                 />
-                <p className="text-xs text-muted-foreground">Nama ini digunakan sebagai ID sesi, tidak bisa diubah setelah dibuat.</p>
+                <p className="text-xs text-muted-foreground">Nama ini digunakan sebagai ID sesi, tidak bisa diawali &quot;asisten-&quot; atau diubah setelah dibuat.</p>
               </div>
             </div>
             <DialogFooter>
@@ -871,24 +1089,78 @@ function KoneksiWATab() {
         </DialogContent>
       </Dialog>
 
-      {/* Dialog: Hapus Chatbot */}
-      <Dialog open={isDeleteOpen} onOpenChange={setIsDeleteOpen}>
+      {/* Dialog: Putuskan Koneksi Rutin (Riwayat Chat Tetap Aman) */}
+      <Dialog open={isDisconnectOpen} onOpenChange={setIsDisconnectOpen}>
         <DialogContent className="sm:max-w-[425px]">
           <DialogHeader>
-            <DialogTitle>Hapus Chatbot</DialogTitle>
+            <DialogTitle className="flex items-center gap-2">
+              <LogOut className="h-5 w-5 text-amber-600" />
+              Putuskan Koneksi WhatsApp
+            </DialogTitle>
             <DialogDescription>
-              Apakah Anda yakin ingin menghapus chatbot <strong className="text-slate-800">{nameToDelete}</strong>?
+              Sesi <strong className="text-foreground">{nameToDisconnect}</strong> akan dikeluarkan dari perangkat WhatsApp tertaut.
               <br /><br />
-              <span className="text-rose-600 font-medium">Bot ini akan berhenti membalas pesan secara permanen.</span>
+              <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                Seluruh riwayat chat dan data pelanggan tetap tersimpan aman. Anda dapat menautkannya kembali kapan saja lewat Scan QR.
+              </span>
             </DialogDescription>
           </DialogHeader>
           <DialogFooter className="mt-4">
+            <Button variant="outline" onClick={() => setIsDisconnectOpen(false)} disabled={isDisconnectLoading}>
+              Batal
+            </Button>
+            <Button
+              className="bg-amber-600 hover:bg-amber-700 text-white"
+              onClick={handleDisconnect}
+              disabled={isDisconnectLoading}
+            >
+              {isDisconnectLoading && <Loader2 className="h-4 w-4 animate-spin mr-2" />}
+              Ya, Putuskan Koneksi
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Dialog: Hapus Chatbot Permanen */}
+      <Dialog
+        open={isDeleteOpen}
+        onOpenChange={(open) => {
+          setIsDeleteOpen(open);
+          if (!open) setDeleteConfirmed(false);
+        }}
+      >
+        <DialogContent className="sm:max-w-[440px]">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-rose-600">
+              <AlertTriangle className="h-5 w-5" />
+              Hapus Chatbot Permanen
+            </DialogTitle>
+            <DialogDescription>
+              Anda akan menghapus sesi chatbot <strong className="text-foreground">{nameToDelete}</strong> secara permanen.
+              <br /><br />
+              <span className="text-rose-600 font-medium">
+                Peringatan: Seluruh riwayat chat (percakapan &amp; pesan) pada sesi ini akan ikut terhapus permanen dan tidak bisa dipulihkan. Jika hanya ingin mengganti atau memutus nomor, gunakan tombol &quot;Putuskan&quot;.
+              </span>
+            </DialogDescription>
+          </DialogHeader>
+          <label className="flex items-start gap-2.5 rounded-lg border border-rose-200 bg-rose-50/60 dark:bg-rose-950/20 p-3 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              checked={deleteConfirmed}
+              onChange={(e) => setDeleteConfirmed(e.target.checked)}
+              className="mt-0.5 h-4 w-4 accent-rose-600"
+            />
+            <span className="text-foreground">
+              Saya mengerti sesi <strong>{nameToDelete}</strong> dan seluruh riwayat chat terkait akan dihapus permanen.
+            </span>
+          </label>
+          <DialogFooter className="mt-2">
             <Button variant="outline" onClick={() => setIsDeleteOpen(false)} disabled={isDeleteLoading}>
               Batal
             </Button>
-            <Button variant="destructive" onClick={handleDelete} disabled={isDeleteLoading}>
+            <Button variant="destructive" onClick={handleDelete} disabled={!deleteConfirmed || isDeleteLoading}>
               {isDeleteLoading && <Loader2 className="h-4 w-4 animate-spin mr-2" />}
-              Ya, Hapus
+              Ya, Hapus Permanen
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1025,6 +1297,9 @@ function KoneksiWATab() {
 
 function KoneksiAsistenWATab() {
   const { user } = useAuthStore();
+  const userRole = (user?.role || "").toLowerCase();
+  const canManageAssistant =
+    userRole === "superadmin" || userRole === "manager" || userRole === "administrator";
   const [instances, setInstances] = React.useState<any[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [qrCodeData, setQrCodeData] = React.useState<{ id: string; url: string } | null>(null);
@@ -1036,18 +1311,35 @@ function KoneksiAsistenWATab() {
   const [connectingSession, setConnectingSession] = React.useState<string | null>(null);
   const [connectedSession, setConnectedSession] = React.useState<{ id: string; phone?: string; name?: string } | null>(null);
   const [isCreating, setIsCreating] = React.useState(false);
+  const [isDisconnecting, setIsDisconnecting] = React.useState(false);
+  const [isDeleteOpen, setIsDeleteOpen] = React.useState(false);
+  const [deleteConfirmed, setDeleteConfirmed] = React.useState(false);
   const [isDeleting, setIsDeleting] = React.useState(false);
+
+  const qrOpenRef = React.useRef(false);
+  const qrRefreshCountRef = React.useRef(0);
+  React.useEffect(() => {
+    qrOpenRef.current = Boolean(qrCodeData);
+  }, [qrCodeData]);
 
   const tenantShort = (user?.tenantId || user?.id || "demo").slice(0, 8);
   const assistantSessionName = `asisten-${tenantShort}`;
 
   const fetchInstances = async () => {
+    if (!canManageAssistant) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const query = user?.tenantId && user.role !== "superadmin" ? `?tenantId=${user.tenantId}` : "";
       let res = await fetch(`/api/v1/waha/instances${query}`);
       if (!res.ok) {
         res = await fetch(`/api/v1/waha/instances/db${query}`);
+      }
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.message || `HTTP ${res.status}`);
       }
       const data = await res.json();
       const list = Array.isArray(data?.data) ? data.data : (Array.isArray(data) ? data : []);
@@ -1061,17 +1353,44 @@ function KoneksiAsistenWATab() {
 
   React.useEffect(() => {
     fetchInstances();
-  }, [user?.tenantId, user?.role]);
+  }, [user?.tenantId, user?.role, canManageAssistant]);
 
-  // Polling status saat QR discan (kiblat: KoneksiWATab)
+  // Bounded polling status saat QR discan (berhenti saat WORKING, error otorisasi, atau batas 3 menit)
   React.useEffect(() => {
     if (!connectingSession) return;
     let isMounted = true;
+    let consecutiveErrors = 0;
+    const deadline = Date.now() + MAX_STATUS_POLL_MS;
+
     const interval = setInterval(async () => {
+      if (Date.now() >= deadline) {
+        clearInterval(interval);
+        if (!isMounted) return;
+        setConnectingSession(null);
+        toast.info("Pemindaian QR Asisten berakhir karena batas waktu.", {
+          description: "Klik Tampilkan QR Code lagi jika ingin menyambungkan nomor Asisten.",
+        });
+        return;
+      }
+      if (typeof document !== "undefined" && document.hidden) {
+        return;
+      }
       try {
         const res = await fetch(`/api/v1/waha/instances/${connectingSession}/status`);
-        if (res.status === 403) { clearInterval(interval); return; }
-        if (!res.ok) return;
+        if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 429) {
+          clearInterval(interval);
+          if (isMounted) setConnectingSession(null);
+          return;
+        }
+        if (!res.ok) {
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 5) {
+            clearInterval(interval);
+            if (isMounted) setConnectingSession(null);
+          }
+          return;
+        }
+        consecutiveErrors = 0;
         const data = await res.json();
         const status = (data?.status || "").toUpperCase();
 
@@ -1088,7 +1407,7 @@ function KoneksiAsistenWATab() {
             name: profileName,
           });
 
-          if (!qrCodeData) {
+          if (!qrOpenRef.current) {
             toast.success("WhatsApp Asisten Berhasil Terhubung!", {
               description: `Nomor ${phone ? "+" + phone : ""} siap melayani pertanyaan internal staf (cuti, presensi, slip gaji).`,
               duration: 7000,
@@ -1098,14 +1417,20 @@ function KoneksiAsistenWATab() {
           setConnectingSession(null);
           fetchInstances();
         }
-      } catch {}
-    }, 2500);
+      } catch {
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) {
+          clearInterval(interval);
+          if (isMounted) setConnectingSession(null);
+        }
+      }
+    }, 3000);
 
     return () => {
       isMounted = false;
       clearInterval(interval);
     };
-  }, [connectingSession, qrCodeData]);
+  }, [connectingSession]);
 
   // ponytail: QR WAHA butuh waktu boot, poll berulang hingga siap (kiblat: KoneksiWATab)
   const fetchQrWithRetry = async (sessionName: string, attempts = 15, delayMs = 1500) => {
@@ -1113,7 +1438,9 @@ function KoneksiAsistenWATab() {
     setQrError(null);
     for (let i = 0; i < attempts; i++) {
       try {
-        const res = await fetch(`/api/v1/waha/instances/${sessionName}/qr`);
+        const res = await fetch(`/api/v1/waha/instances/${sessionName}/qr`, {
+          cache: "no-store",
+        });
         if (res.ok) {
           const blob = await res.blob();
           const url = URL.createObjectURL(blob);
@@ -1125,6 +1452,9 @@ function KoneksiAsistenWATab() {
           setQrLoading(false);
           return;
         }
+        if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 429) {
+          break;
+        }
       } catch {
         // teruskan retry
       }
@@ -1134,7 +1464,7 @@ function KoneksiAsistenWATab() {
     setQrError("QR belum tersedia. Pastikan server WAHA aktif, lalu coba muat ulang.");
   };
 
-  // Countdown QR 60 detik, otomatis refresh QR saat kedaluwarsa
+  // Countdown QR 60 detik, otomatis refresh QR maksimal MAX_QR_AUTO_REFRESHES kali
   React.useEffect(() => {
     if (!qrExpiresAt || !qrSession) return;
     const tick = () => {
@@ -1142,7 +1472,16 @@ function KoneksiAsistenWATab() {
       setQrCountdown(remaining);
       if (remaining === 0) {
         setQrExpiresAt(null);
-        fetchQrWithRetry(qrSession, 5, 1200);
+        if (qrRefreshCountRef.current < MAX_QR_AUTO_REFRESHES) {
+          qrRefreshCountRef.current += 1;
+          fetchQrWithRetry(qrSession, 5, 1200);
+        } else {
+          setQrCodeData((prev) => {
+            if (prev?.url) URL.revokeObjectURL(prev.url);
+            return null;
+          });
+          setQrError("QR kedaluwarsa. Klik Muat Ulang QR untuk mencoba lagi.");
+        }
       }
     };
     tick();
@@ -1168,6 +1507,7 @@ function KoneksiAsistenWATab() {
           body: JSON.stringify({
             name: targetName,
             tenantId: user?.tenantId,
+            purpose: "assistant",
           }),
         });
         if (!createRes.ok) {
@@ -1175,14 +1515,22 @@ function KoneksiAsistenWATab() {
           throw new Error(err.message || "Gagal membuat sesi WhatsApp Asisten");
         }
       } else if (assistantInstance.status !== "WORKING") {
-        await fetch(`/api/v1/waha/instances/${targetName}/restart`, { method: "POST" }).catch(() => null);
+        const restartRes = await fetch(`/api/v1/waha/instances/${targetName}/restart`, { method: "POST" });
+        if (!restartRes.ok) {
+          const err = await restartRes.json().catch(() => ({}));
+          throw new Error(err.message || "Gagal menyiapkan ulang sesi WhatsApp Asisten");
+        }
       }
 
       fetchInstances();
 
       // 2. Langsung buka modal QR dalam mode loading & mulai retry sampai QR siap
+      qrRefreshCountRef.current = 0;
       setConnectedSession(null);
-      setQrCodeData(null);
+      setQrCodeData((prev) => {
+        if (prev?.url) URL.revokeObjectURL(prev.url);
+        return null;
+      });
       setQrExpiresAt(null);
       setQrError(null);
       setQrSession(targetName);
@@ -1195,24 +1543,66 @@ function KoneksiAsistenWATab() {
     }
   };
 
+  // Routine disconnect: hanya logout dari WAHA tanpa menghapus row WhatsappInstance
   const handleDisconnect = async () => {
     if (!assistantInstance) return;
-    setIsDeleting(true);
+    setIsDisconnecting(true);
     try {
-      await fetch(`/api/v1/waha/instances/${assistantInstance.instanceName}/logout`, { method: "POST" }).catch(() => {});
-      const query = user?.tenantId && user.role !== "superadmin" ? `?tenantId=${user.tenantId}` : "";
-      await fetch(`/api/v1/waha/instances/${assistantInstance.instanceName}${query}`, { method: "DELETE" });
-      toast.success("Nomor WhatsApp Asisten berhasil diputuskan.");
+      const res = await fetch(`/api/v1/waha/instances/${assistantInstance.instanceName}/logout`, {
+        method: "POST",
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.message || "Gagal memutuskan koneksi WhatsApp Asisten");
+      }
+      toast.success("Nomor WhatsApp Asisten berhasil diputuskan. Sesi tetap disimpan untuk Scan QR ulang.");
       setConnectingSession(null);
       setQrSession(null);
-      setQrCodeData(null);
+      setQrCodeData((prev) => {
+        if (prev?.url) URL.revokeObjectURL(prev.url);
+        return null;
+      });
       fetchInstances();
-    } catch {
-      toast.error("Gagal memutuskan sesi WhatsApp");
+    } catch (err: any) {
+      toast.error(err?.message || "Gagal memutuskan sesi WhatsApp");
+    } finally {
+      setIsDisconnecting(false);
+    }
+  };
+
+  // Permanent delete: hanya setelah konfirmasi eksplisit, backend sudah melakukan logout + delete
+  const handlePermanentDelete = async () => {
+    if (!assistantInstance || !deleteConfirmed) return;
+    setIsDeleting(true);
+    try {
+      const query = user?.tenantId && user.role !== "superadmin" ? `?tenantId=${user.tenantId}` : "";
+      const res = await fetch(`/api/v1/waha/instances/${assistantInstance.instanceName}${query}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.message || "Gagal menghapus sesi WhatsApp Asisten");
+      }
+      toast.success("Sesi WhatsApp Asisten berhasil dihapus permanen.");
+      setIsDeleteOpen(false);
+      setDeleteConfirmed(false);
+      setConnectingSession(null);
+      setQrSession(null);
+      setQrCodeData((prev) => {
+        if (prev?.url) URL.revokeObjectURL(prev.url);
+        return null;
+      });
+      fetchInstances();
+    } catch (err: any) {
+      toast.error(err?.message || "Gagal menghapus sesi WhatsApp");
     } finally {
       setIsDeleting(false);
     }
   };
+
+  if (!canManageAssistant) {
+    return null;
+  }
 
   const isOnline = assistantInstance && (assistantInstance.status === "WORKING" || assistantInstance.status === "CONNECTED");
   const assistantPhone = assistantInstance
@@ -1269,16 +1659,25 @@ function KoneksiAsistenWATab() {
                   <p className="text-[11px] text-muted-foreground mt-1">
                     Nama Sesi: <code className="font-mono bg-muted px-1 rounded">{assistantInstance.instanceName}</code>
                   </p>
+                  <p className="text-[11px] text-muted-foreground mt-0.5 flex items-center gap-1">
+                    <Activity className="h-3 w-3 shrink-0 text-emerald-600/80" />
+                    <span>
+                      {formatLastWebhookLabel(
+                        assistantInstance.lastWebhookAt ?? assistantInstance.dbStats?.lastWebhookAt,
+                        assistantInstance.lastWebhookEvent ?? assistantInstance.dbStats?.lastWebhookEvent,
+                      )}
+                    </span>
+                  </p>
                 </div>
                 <div className="flex items-center gap-2">
                   <Button
                     variant="outline"
                     size="sm"
-                    className="text-xs text-rose-600 hover:text-rose-700 hover:bg-rose-50 border-rose-200"
+                    className="text-xs text-amber-700 hover:text-amber-800 hover:bg-amber-50 border-amber-200"
                     onClick={handleDisconnect}
-                    disabled={isDeleting}
+                    disabled={isDisconnecting}
                   >
-                    <Trash2 className="h-3.5 w-3.5 mr-1" />
+                    {isDisconnecting ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <LogOut className="h-3.5 w-3.5 mr-1" />}
                     Putuskan Nomor
                   </Button>
                 </div>
@@ -1294,6 +1693,17 @@ function KoneksiAsistenWATab() {
                 <p className="text-xs text-muted-foreground">
                   Klik tombol di bawah untuk menampilkan QR Code WhatsApp, lalu scan menggunakan ponsel WhatsApp resmi asisten internal kantor.
                 </p>
+                {assistantInstance && (
+                  <p className="text-[11px] text-muted-foreground pt-1 flex items-center justify-center gap-1">
+                    <Activity className="h-3 w-3 shrink-0 text-emerald-600/80" />
+                    <span>
+                      {formatLastWebhookLabel(
+                        assistantInstance.lastWebhookAt ?? assistantInstance.dbStats?.lastWebhookAt,
+                        assistantInstance.lastWebhookEvent ?? assistantInstance.dbStats?.lastWebhookEvent,
+                      )}
+                    </span>
+                  </p>
+                )}
               </div>
               <div className="flex flex-wrap items-center justify-center gap-2">
                 <Button
@@ -1303,18 +1713,21 @@ function KoneksiAsistenWATab() {
                   disabled={isCreating}
                 >
                   {isCreating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <QrCode className="h-3.5 w-3.5" />}
-                  Tampilkan QR Code WhatsApp Asisten
+                  {assistantInstance ? "Sambungkan Ulang QR Asisten" : "Tampilkan QR Code WhatsApp Asisten"}
                 </Button>
                 {assistantInstance && (
                   <Button
                     variant="outline"
                     size="sm"
                     className="text-xs text-rose-600 hover:text-rose-700 hover:bg-rose-50 border-rose-200"
-                    onClick={handleDisconnect}
+                    onClick={() => {
+                      setDeleteConfirmed(false);
+                      setIsDeleteOpen(true);
+                    }}
                     disabled={isDeleting}
                   >
                     <Trash2 className="h-3.5 w-3.5 mr-1" />
-                    Hapus Sesi
+                    Hapus Sesi Permanen
                   </Button>
                 )}
               </div>
@@ -1455,6 +1868,52 @@ function KoneksiAsistenWATab() {
               </DialogFooter>
             </>
           )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Dialog: Konfirmasi Hapus Permanen Sesi Asisten */}
+      <Dialog
+        open={isDeleteOpen}
+        onOpenChange={(open) => {
+          setIsDeleteOpen(open);
+          if (!open) setDeleteConfirmed(false);
+        }}
+      >
+        <DialogContent className="sm:max-w-[430px]">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-rose-600">
+              <AlertTriangle className="h-5 w-5" />
+              Hapus Sesi Asisten Permanen
+            </DialogTitle>
+            <DialogDescription>
+              Anda akan menghapus sesi WhatsApp Asisten{" "}
+              <strong className="text-foreground">{assistantInstance?.instanceName}</strong> secara permanen dari WAHA dan database.
+              <br /><br />
+              <span className="text-rose-600 font-medium">
+                Sesi dan relasi instance terkait akan dihapus permanen. Gunakan &quot;Putuskan Nomor&quot; bila hanya ingin mengganti perangkat.
+              </span>
+            </DialogDescription>
+          </DialogHeader>
+          <label className="flex items-start gap-2.5 rounded-lg border border-rose-200 bg-rose-50/60 dark:bg-rose-950/20 p-3 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              checked={deleteConfirmed}
+              onChange={(e) => setDeleteConfirmed(e.target.checked)}
+              className="mt-0.5 h-4 w-4 accent-rose-600"
+            />
+            <span className="text-foreground">
+              Saya mengerti sesi Asisten ini akan dihapus permanen beserta seluruh riwayat terkait sesi ini.
+            </span>
+          </label>
+          <DialogFooter className="mt-2">
+            <Button variant="outline" onClick={() => setIsDeleteOpen(false)} disabled={isDeleting}>
+              Batal
+            </Button>
+            <Button variant="destructive" onClick={handlePermanentDelete} disabled={!deleteConfirmed || isDeleting}>
+              {isDeleting && <Loader2 className="h-4 w-4 animate-spin mr-2" />}
+              Ya, Hapus Permanen
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>

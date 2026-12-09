@@ -21,6 +21,9 @@ describe('WahaController - Unit Tests (Feature 6 Call Reject & Webhooks)', () =>
     downloadAndStoreMedia: jest
       .fn()
       .mockResolvedValue('/uploads/incoming/voice.ogg'),
+    reconcileSameTenantHistory: jest
+      .fn()
+      .mockResolvedValue({ reconciled: 0, sourceInstances: [] }),
   };
 
   const mockPrismaService = {
@@ -330,13 +333,139 @@ describe('WahaController - Unit Tests (Feature 6 Call Reject & Webhooks)', () =>
 
     it('harus menolak request dengan ForbiddenException jika webhook secret salah', async () => {
       const payload = { session: 'zafi-cs', event: 'message' };
-      // Must be a genuinely external IP — controller trusts internal ranges
-      // (127.*, 10.*, 172.*, 192.168.*) and would bypass the secret check.
       const req = { ip: '8.8.8.8', query: {} };
 
       await expect(
         controller.handleWebhook(payload, 'wrong-secret', req),
       ).rejects.toThrow('Invalid or missing webhook secret');
+    });
+
+    it('harus menolak request tanpa secret atau secret salah di production meskipun dari IP privat', async () => {
+      const prevEnv = process.env.NODE_ENV;
+      const prevSecret = process.env.WAHA_WEBHOOK_SECRET;
+      process.env.NODE_ENV = 'production';
+      process.env.WAHA_WEBHOOK_SECRET = 'prod-webhook-secret-xyz';
+
+      try {
+        const payload = { session: 'zafi-cs', event: 'session.status', payload: { status: 'WORKING' } };
+        const privateIps = ['127.0.0.1', '::1', '10.0.0.5', '172.17.0.3', '192.168.1.15'];
+
+        for (const ip of privateIps) {
+          await expect(
+            controller.handleWebhook(payload, undefined, { ip, headers: {}, query: {} }),
+          ).rejects.toThrow('Invalid or missing webhook secret');
+
+          await expect(
+            controller.handleWebhook(payload, 'wrong-secret', { ip, headers: {}, query: {} }),
+          ).rejects.toThrow('Invalid or missing webhook secret');
+        }
+
+        const validRes = await controller.handleWebhook(
+          payload,
+          'prod-webhook-secret-xyz',
+          { ip: '172.17.0.3', headers: {}, query: {} },
+        );
+        expect(validRes).toEqual({ status: 'success' });
+      } finally {
+        process.env.NODE_ENV = prevEnv;
+        if (prevSecret === undefined) delete process.env.WAHA_WEBHOOK_SECRET;
+        else process.env.WAHA_WEBHOOK_SECRET = prevSecret;
+      }
+    });
+
+    it('tidak boleh menulis body pesan ke log aplikasi atau menyimpan payload mentah pesan/media di webhookLog', async () => {
+      const logSpy = jest.spyOn(Logger.prototype, 'log');
+      const sensitiveText = 'RAHASIA_GAJI_PEGAWAI_998877';
+      const sensitiveMediaUrl = 'https://cdn.example.invalid/private/slip-gaji.pdf';
+
+      const payload = {
+        session: 'zafi-cs',
+        event: 'message',
+        id: 'evt-privacy-1',
+        payload: {
+          id: 'msg-privacy-1',
+          from: '628111222333@c.us',
+          fromMe: false,
+          type: 'document',
+          body: sensitiveText,
+          hasMedia: true,
+          media: {
+            url: sensitiveMediaUrl,
+            mimetype: 'application/pdf',
+          },
+          _data: {
+            quotedMsg: { body: 'Quoted secret text' },
+          },
+        },
+      };
+
+      await controller.handleWebhook(payload);
+
+      const allLogLines = logSpy.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(allLogLines).not.toContain(sensitiveText);
+
+      expect(mockPrismaService.webhookLog.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            instanceName: 'zafi-cs',
+            event: 'message',
+            payload: expect.objectContaining({
+              event: 'message',
+              session: 'zafi-cs',
+              message: expect.objectContaining({
+                msgId: 'msg-privacy-1',
+                type: 'document',
+                hasMedia: true,
+                mimetype: 'application/pdf',
+                bodyLength: sensitiveText.length,
+              }),
+            }),
+          }),
+        }),
+      );
+
+      const storedPayload = mockPrismaService.webhookLog.create.mock.calls[0][0].data.payload;
+      const serialized = JSON.stringify(storedPayload);
+      expect(serialized).not.toContain(sensitiveText);
+      expect(serialized).not.toContain(sensitiveMediaUrl);
+      expect(serialized).not.toContain('Quoted secret text');
+
+      logSpy.mockRestore();
+    });
+
+    it('session.status WORKING harus menyimpan nomor telepon dan memicu rekonsiliasi tenant yang sama tanpa menghapus row saat STOPPED', async () => {
+      await controller.handleWebhook({
+        session: 'zafi-cs',
+        event: 'session.status',
+        id: 'evt-stop-1',
+        payload: { status: 'STOPPED' },
+      });
+      expect(mockPrismaService.whatsappInstance.delete).not.toHaveBeenCalled();
+
+      await controller.handleWebhook({
+        session: 'zafi-cs',
+        event: 'session.status',
+        id: 'evt-work-1',
+        payload: {
+          status: 'WORKING',
+          me: { id: '628123456789@c.us', pushName: 'Toko Zafi' },
+        },
+      });
+
+      expect(mockPrismaService.whatsappInstance.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { instanceName: 'zafi-cs' },
+          data: expect.objectContaining({
+            status: 'WORKING',
+            phone: '628123456789',
+            profileName: 'Toko Zafi',
+          }),
+        }),
+      );
+      expect(mockWahaService.reconcileSameTenantHistory).toHaveBeenCalledWith(
+        'zafi-cs',
+        '628123456789',
+      );
     });
   });
 });
