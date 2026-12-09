@@ -541,5 +541,98 @@ describe('WahaService - Unit Tests (Features 1, 2, 6)', () => {
         data: { instanceName: 'cs-baru' },
       });
     });
+
+    it('reconcileSameTenantHistory tidak pernah menghapus row dirinya sendiri saat dua pemanggilan overlap atau source sudah menjadi target', async () => {
+      const convStore = new Map<string, any>([
+        ['conv-only-1', { id: 'conv-only-1', instanceName: 'cs-lama', contactId: 'c-1', lastMessageAt: new Date() }],
+      ]);
+
+      mockPrismaService.whatsappInstance.findUnique.mockResolvedValue({
+        instanceName: 'cs-baru',
+        tenantId: 'tenant-A',
+        phone: '628111000999',
+        status: 'WORKING',
+      });
+      mockPrismaService.whatsappInstance.findMany.mockResolvedValue([
+        {
+          instanceName: 'cs-lama',
+          tenantId: 'tenant-A',
+          phone: '628111000999',
+          status: 'STOPPED',
+        },
+      ]);
+
+      // Simulasikan pembacaan stale pada panggilan ke-2: findMany masih mengembalikan conv-only-1
+      // padahal findUnique untuk targetInstance sudah menemukan row yang sama (existingTarget.id === conv.id).
+      mockPrismaService.conversation.findMany.mockImplementation(async () =>
+        Array.from(convStore.values()),
+      );
+      mockPrismaService.conversation.findUnique.mockImplementation(async ({ where }: any) => {
+        const { instanceName, contactId } = where.instanceName_contactId;
+        return (
+          Array.from(convStore.values()).find(
+            (c) => c.instanceName === instanceName && c.contactId === contactId,
+          ) || null
+        );
+      });
+      mockPrismaService.conversation.update.mockImplementation(async ({ where, data }: any) => {
+        const existing = convStore.get(where.id);
+        const updated = { ...existing, ...data };
+        convStore.set(where.id, updated);
+        return updated;
+      });
+
+      const [r1, r2] = await Promise.all([
+        service.reconcileSameTenantHistory('cs-baru', '628111000999@c.us'),
+        service.reconcileSameTenantHistory('cs-baru', '628111000999@c.us'),
+      ]);
+
+      expect(r1).toEqual({ reconciled: 1, sourceInstances: ['cs-lama'] });
+      expect(r2).toEqual({ reconciled: 0, sourceInstances: ['cs-lama'] });
+      expect(mockPrismaService.conversation.delete).not.toHaveBeenCalled();
+      expect(convStore.get('conv-only-1')?.instanceName).toBe('cs-baru');
+
+      // Kasus langsung ketika existingTarget.id === conv.id (mis. snapshot lintas-proses)
+      mockPrismaService.conversation.findMany.mockResolvedValueOnce([
+        { id: 'conv-only-1', instanceName: 'cs-lama', contactId: 'c-1', lastMessageAt: new Date() },
+      ]);
+      await service.reconcileSameTenantHistory('cs-baru', '628111000999@c.us');
+      expect(mockPrismaService.conversation.delete).not.toHaveBeenCalled();
+      expect(convStore.has('conv-only-1')).toBe(true);
+    });
+
+    it('sendMessage failure tidak menulis raw error.response.data atau teks pesan ke log', async () => {
+      const errorSpy = jest.spyOn(Logger.prototype, 'error');
+      const secretChatText = 'RAHASIA_CHAT_PELANGGAN_778899';
+
+      mockedAxios.post.mockImplementation(async (url: string) => {
+        if (String(url).includes('/api/sendText')) {
+          throw {
+            message: 'Request failed with status code 502',
+            code: 'ERR_BAD_RESPONSE',
+            response: {
+              status: 502,
+              data: {
+                error: 'WAHA_SESSION_BROKEN',
+                echoPayload: { text: secretChatText },
+              },
+            },
+          };
+        }
+        return { data: { success: true } };
+      });
+
+      await expect(
+        service.sendMessage('cs-1', '628123456789@c.us', secretChatText),
+      ).rejects.toBeDefined();
+
+      const errorLogs = errorSpy.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(errorLogs).toContain('status=502');
+      expect(errorLogs).toContain('code=ERR_BAD_RESPONSE');
+      expect(errorLogs).toContain('responseLen=');
+      expect(errorLogs).not.toContain(secretChatText);
+      expect(errorLogs).not.toContain('echoPayload');
+      errorSpy.mockRestore();
+    });
   });
 });

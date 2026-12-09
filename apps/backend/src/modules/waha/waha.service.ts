@@ -13,6 +13,33 @@ export class WahaService implements OnApplicationBootstrap {
   private isAutoRestoring = false;
   // ponytail: endpoint /contacts/about rusak di WEBJS engine tertentu; cooldown agar tidak spam 500
   private contactAboutDisabledUntil = 0;
+  private readonly reconcileChains = new Map<string, Promise<any>>();
+
+  private formatSafeSendError(error: any): string {
+    const status = error?.response?.status;
+    const code =
+      error?.code || error?.response?.data?.code || error?.response?.data?.error;
+    let responseLen = 0;
+    if (error?.response?.data !== undefined) {
+      try {
+        responseLen =
+          typeof error.response.data === 'string'
+            ? error.response.data.length
+            : JSON.stringify(error.response.data).length;
+      } catch {
+        responseLen = 0;
+      }
+    }
+    const parts = [
+      status !== undefined ? `status=${status}` : null,
+      code ? `code=${String(code).slice(0, 64)}` : null,
+      responseLen > 0 ? `responseLen=${responseLen}` : null,
+      !status && error?.message
+        ? `msg=${String(error.message).slice(0, 120)}`
+        : null,
+    ].filter(Boolean);
+    return parts.join(' ') || 'unknown error';
+  }
 
   constructor(
     private readonly configService: ConfigService,
@@ -450,131 +477,154 @@ export class WahaService implements OnApplicationBootstrap {
       return { reconciled: 0, sourceInstances: [] };
     }
 
-    const siblings = await this.prisma.whatsappInstance
-      .findMany({
-        where: {
-          tenantId: targetInstance.tenantId,
-          instanceName: { not: targetInstance.instanceName },
-        },
-      })
-      .catch(() => []);
+    const executeReconcile = async () => {
+      const siblings = await this.prisma.whatsappInstance
+        .findMany({
+          where: {
+            tenantId: targetInstance.tenantId,
+            instanceName: { not: targetInstance.instanceName },
+          },
+        })
+        .catch(() => []);
 
-    const matchingSources = siblings.filter(
-      (s: any) =>
-        s.tenantId === targetInstance.tenantId &&
-        !String(s.instanceName || '').toLowerCase().startsWith('asisten-') &&
-        s.status !== 'WORKING' &&
-        this.normalizePhoneDigits(s.phone) === normalizedPhone,
-    );
+      const matchingSources = siblings.filter(
+        (s: any) =>
+          s.tenantId === targetInstance.tenantId &&
+          !String(s.instanceName || '').toLowerCase().startsWith('asisten-') &&
+          s.status !== 'WORKING' &&
+          this.normalizePhoneDigits(s.phone) === normalizedPhone,
+      );
 
-    if (matchingSources.length === 0) {
-      return { reconciled: 0, sourceInstances: [] };
-    }
+      if (matchingSources.length === 0) {
+        return { reconciled: 0, sourceInstances: [] };
+      }
 
-    const runInTx = async (tx: any) => {
-      let totalMoved = 0;
-      const sourceInstances: string[] = [];
+      const runInTx = async (tx: any) => {
+        let totalMoved = 0;
+        const sourceInstances: string[] = [];
 
-      for (const source of matchingSources) {
-        const sourceConvs = await tx.conversation.findMany({
-          where: { instanceName: source.instanceName },
-        });
-        if (!Array.isArray(sourceConvs) || sourceConvs.length === 0) continue;
-
-        sourceInstances.push(source.instanceName);
-        for (const conv of sourceConvs) {
-          const existingTarget = await tx.conversation.findUnique({
-            where: {
-              instanceName_contactId: {
-                instanceName: targetInstance.instanceName,
-                contactId: conv.contactId,
-              },
-            },
-          });
-
-          if (!existingTarget) {
-            await tx.conversation.update({
-              where: { id: conv.id },
-              data: { instanceName: targetInstance.instanceName },
-            });
-            totalMoved++;
-          } else {
-            await tx.message.updateMany({
-              where: { conversationId: conv.id },
-              data: { conversationId: existingTarget.id },
-            });
-            if (tx.note?.updateMany) {
-              await tx.note.updateMany({
-                where: { conversationId: conv.id },
-                data: { conversationId: existingTarget.id },
-              });
-            }
-            if (tx.conversationAssignment?.updateMany) {
-              await tx.conversationAssignment.updateMany({
-                where: { conversationId: conv.id },
-                data: { conversationId: existingTarget.id },
-              });
-            }
-            if (tx.aiSession?.updateMany) {
-              await tx.aiSession.updateMany({
-                where: { conversationId: conv.id },
-                data: { conversationId: existingTarget.id },
-              });
-            }
-            if (
-              conv.lastMessageAt &&
-              existingTarget.lastMessageAt &&
-              new Date(conv.lastMessageAt) > new Date(existingTarget.lastMessageAt)
-            ) {
-              await tx.conversation.update({
-                where: { id: existingTarget.id },
-                data: { lastMessageAt: conv.lastMessageAt },
-              });
-            }
-            await tx.conversation.delete({ where: { id: conv.id } });
-            totalMoved++;
-          }
-        }
-
-        if (tx.followUp?.findMany) {
-          const sourceFollowUps = await tx.followUp.findMany({
+        for (const source of matchingSources) {
+          const sourceConvs = await tx.conversation.findMany({
             where: { instanceName: source.instanceName },
           });
-          for (const fu of sourceFollowUps) {
-            const dup = await tx.followUp.findUnique({
+          if (!Array.isArray(sourceConvs) || sourceConvs.length === 0) continue;
+
+          sourceInstances.push(source.instanceName);
+          for (const conv of sourceConvs) {
+            if (conv.instanceName === targetInstance.instanceName) continue;
+
+            const existingTarget = await tx.conversation.findUnique({
               where: {
-                contactId_instanceName: {
-                  contactId: fu.contactId,
+                instanceName_contactId: {
                   instanceName: targetInstance.instanceName,
+                  contactId: conv.contactId,
                 },
               },
             });
-            if (!dup) {
-              await tx.followUp.update({
-                where: { id: fu.id },
+
+            if (existingTarget?.id === conv.id) {
+              continue;
+            }
+
+            if (!existingTarget) {
+              await tx.conversation.update({
+                where: { id: conv.id },
                 data: { instanceName: targetInstance.instanceName },
               });
+              totalMoved++;
             } else {
-              await tx.followUp.delete({ where: { id: fu.id } });
+              await tx.message.updateMany({
+                where: { conversationId: conv.id },
+                data: { conversationId: existingTarget.id },
+              });
+              if (tx.note?.updateMany) {
+                await tx.note.updateMany({
+                  where: { conversationId: conv.id },
+                  data: { conversationId: existingTarget.id },
+                });
+              }
+              if (tx.conversationAssignment?.updateMany) {
+                await tx.conversationAssignment.updateMany({
+                  where: { conversationId: conv.id },
+                  data: { conversationId: existingTarget.id },
+                });
+              }
+              if (tx.aiSession?.updateMany) {
+                await tx.aiSession.updateMany({
+                  where: { conversationId: conv.id },
+                  data: { conversationId: existingTarget.id },
+                });
+              }
+              if (
+                conv.lastMessageAt &&
+                existingTarget.lastMessageAt &&
+                new Date(conv.lastMessageAt) > new Date(existingTarget.lastMessageAt)
+              ) {
+                await tx.conversation.update({
+                  where: { id: existingTarget.id },
+                  data: { lastMessageAt: conv.lastMessageAt },
+                });
+              }
+              await tx.conversation.delete({ where: { id: conv.id } });
+              totalMoved++;
+            }
+          }
+
+          if (tx.followUp?.findMany) {
+            const sourceFollowUps = await tx.followUp.findMany({
+              where: { instanceName: source.instanceName },
+            });
+            for (const fu of sourceFollowUps) {
+              if (fu.instanceName === targetInstance.instanceName) continue;
+              const dup = await tx.followUp.findUnique({
+                where: {
+                  contactId_instanceName: {
+                    contactId: fu.contactId,
+                    instanceName: targetInstance.instanceName,
+                  },
+                },
+              });
+              if (dup?.id === fu.id) continue;
+              if (!dup) {
+                await tx.followUp.update({
+                  where: { id: fu.id },
+                  data: { instanceName: targetInstance.instanceName },
+                });
+              } else {
+                await tx.followUp.delete({ where: { id: fu.id } });
+              }
             }
           }
         }
-      }
 
-      return { reconciled: totalMoved, sourceInstances };
+        return { reconciled: totalMoved, sourceInstances };
+      };
+
+      const result =
+        typeof (this.prisma as any).$transaction === 'function'
+          ? await (this.prisma as any).$transaction(runInTx)
+          : await runInTx(this.prisma);
+
+      if (result.reconciled > 0) {
+        this.logger.log(
+          `[WAHA Reconcile] Memindahkan ${result.reconciled} percakapan ke sesi ${targetInstance.instanceName} dari [${result.sourceInstances.join(', ')}] (tenant=${targetInstance.tenantId})`,
+        );
+      }
+      return result;
     };
 
-    const result =
-      typeof (this.prisma as any).$transaction === 'function'
-        ? await (this.prisma as any).$transaction(runInTx)
-        : await runInTx(this.prisma);
-
-    if (result.reconciled > 0) {
-      this.logger.log(
-        `[WAHA Reconcile] Memindahkan ${result.reconciled} percakapan ke sesi ${targetInstance.instanceName} dari [${result.sourceInstances.join(', ')}] (tenant=${targetInstance.tenantId})`,
-      );
+    // Serialisasi rekonsiliasi per-tenant agar panggilan webhook & polling yang tumpang tindih tidak bertabrakan
+    const lockKey = targetInstance.tenantId;
+    const prev = this.reconcileChains.get(lockKey) || Promise.resolve();
+    const current = prev.catch(() => undefined).then(() => executeReconcile());
+    this.reconcileChains.set(lockKey, current);
+    try {
+      return await current;
+    } finally {
+      if (this.reconcileChains.get(lockKey) === current) {
+        this.reconcileChains.delete(lockKey);
+      }
     }
-    return result;
   }
 
   async getSessions(tenantId?: string): Promise<any> {
@@ -888,10 +938,9 @@ export class WahaService implements OnApplicationBootstrap {
 
       return response.data;
     } catch (error) {
-      const errorDetail = error.response?.data
-        ? JSON.stringify(error.response.data)
-        : error.message;
-      this.logger.error(`Failed to send message: ${errorDetail}`);
+      this.logger.error(
+        `Failed to send message (${this.formatSafeSendError(error)})`,
+      );
 
       // Increment messagesFailed
       await this.prisma.whatsappInstance
@@ -1132,11 +1181,8 @@ export class WahaService implements OnApplicationBootstrap {
 
       return response.data;
     } catch (error) {
-      const errorDetail = error.response?.data
-        ? JSON.stringify(error.response.data)
-        : error.message;
       this.logger.error(
-        `Failed to send image. URL=${imageUrl} | Error: ${errorDetail}`,
+        `Failed to send image (${this.formatSafeSendError(error)})`,
       );
 
       await this.prisma.whatsappInstance
@@ -1260,11 +1306,8 @@ export class WahaService implements OnApplicationBootstrap {
 
       return response.data;
     } catch (error: any) {
-      const errorDetail = error.response?.data
-        ? JSON.stringify(error.response.data)
-        : error.message;
       this.logger.error(
-        `Failed to send document. URL=${documentUrl} | Error: ${errorDetail}`,
+        `Failed to send document (${this.formatSafeSendError(error)})`,
       );
       throw error;
     }
@@ -1379,11 +1422,8 @@ export class WahaService implements OnApplicationBootstrap {
 
       return response.data;
     } catch (error: any) {
-      const errorDetail = error.response?.data
-        ? JSON.stringify(error.response.data)
-        : error.message;
       this.logger.error(
-        `Failed to send video file. URL=${videoUrl} | Error: ${errorDetail}`,
+        `Failed to send video file (${this.formatSafeSendError(error)})`,
       );
       throw error;
     }
@@ -1502,10 +1542,9 @@ export class WahaService implements OnApplicationBootstrap {
 
       return response.data;
     } catch (error: any) {
-      const errorDetail = error.response?.data
-        ? JSON.stringify(error.response.data)
-        : error.message;
-      this.logger.error(`Failed to send native video: ${errorDetail}`);
+      this.logger.error(
+        `Failed to send native video (${this.formatSafeSendError(error)})`,
+      );
 
       if (this.isWebOrSocialUrl(videoUrl)) {
         const textMsg = caption ? `${caption}\n${videoUrl}` : videoUrl;
