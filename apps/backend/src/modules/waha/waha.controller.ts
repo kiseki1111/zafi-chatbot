@@ -12,6 +12,7 @@ import {
   StreamableFile,
   ForbiddenException,
   BadRequestException,
+  BadGatewayException,
   Headers,
   Optional,
   UseGuards,
@@ -20,7 +21,8 @@ import {
 } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
-import { SkipThrottle } from '@nestjs/throttler';
+import { SkipThrottle, Throttle } from '@nestjs/throttler';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { WahaService } from './waha.service';
@@ -58,6 +60,100 @@ export class WahaController
   }
 
   private readonly assistantProcessingChain = new Map<string, Promise<void>>();
+
+  private isSuperadmin(req: any): boolean {
+    return Boolean(
+      req?.user?.roles?.some((r: string) => String(r).toLowerCase() === 'superadmin') ||
+        String(req?.user?.role || '').toLowerCase() === 'superadmin',
+    );
+  }
+
+  private getUserRoles(req: any): string[] {
+    if (Array.isArray(req?.user?.roles) && req.user.roles.length > 0) {
+      return req.user.roles.map((r: any) => String(r).toLowerCase());
+    }
+    return req?.user?.role ? [String(req.user.role).toLowerCase()] : [];
+  }
+
+  private canAccessAssistantSessions(req: any): boolean {
+    if (this.isSuperadmin(req)) return true;
+    const roles = this.getUserRoles(req);
+    return roles.some((r) =>
+      ['manager', 'administrator', 'owner', 'admin'].includes(r),
+    );
+  }
+
+  private isSafeSecretMatch(provided: unknown, expected: string): boolean {
+    if (typeof provided !== 'string' || !expected) return false;
+    const a = Buffer.from(provided, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+
+  private sanitizeWebhookLogPayload(payload: any, sessionName: string) {
+    const event = payload?.event || 'unknown';
+    const base: Record<string, any> = {
+      event,
+      session: sessionName,
+      ...(payload?.id ? { eventId: payload.id } : {}),
+      ...(payload?.timestamp ? { timestamp: payload.timestamp } : {}),
+      ...(payload?.engine || payload?.environment?.engine
+        ? { engine: payload.engine || payload.environment?.engine }
+        : {}),
+    };
+    if (payload?.environment && typeof payload.environment === 'object') {
+      base.environment = {
+        ...(payload.environment.tier ? { tier: payload.environment.tier } : {}),
+        ...(payload.environment.engine ? { engine: payload.environment.engine } : {}),
+        ...(payload.environment.browser ? { browser: payload.environment.browser } : {}),
+        ...(payload.environment.version ? { version: payload.environment.version } : {}),
+        ...(payload.environment.platform ? { platform: payload.environment.platform } : {}),
+      };
+    }
+
+    const inner = payload?.payload;
+    if (event === 'session.status' && inner) {
+      base.status = inner.status;
+      const reason = inner.reason || inner.engine?.reason || inner.error;
+      if (reason) base.reason = reason;
+      if (Array.isArray(inner.statuses)) {
+        base.transitions = inner.statuses.length;
+      }
+      if (inner.me?.id) {
+        base.phone = String(inner.me.id).replace(/@(c\.us|s\.whatsapp\.net|lid)$/i, '');
+      }
+    } else if ((event === 'message' || event === 'message.any') && inner) {
+      base.message = {
+        msgId: inner.id?._serialized || inner.id || null,
+        fromMe: Boolean(inner.fromMe),
+        type: inner.type || 'unknown',
+        timestamp: inner.timestamp || null,
+        hasMedia: Boolean(inner.hasMedia || inner.media?.url || inner.mediaUrl),
+        mimetype: inner.media?.mimetype || inner._data?.mimetype || null,
+        bodyLength: typeof inner.body === 'string' ? inner.body.length : 0,
+        hasQuotedMsg: Boolean(inner.hasQuotedMsg),
+        ack: inner.ack ?? null,
+      };
+    } else if (event === 'message.ack' && inner) {
+      base.ack = {
+        msgId: inner.id?._serialized || inner.id || null,
+        ack: inner.ack,
+        ackName: inner.ackName || null,
+      };
+    } else if ((event === 'call.received' || event === 'call') && inner) {
+      base.call = {
+        callId: inner.id || null,
+        isVideo: Boolean(inner.isVideo),
+        isGroup: Boolean(inner.isGroup),
+      };
+    } else if (event === 'presence.update' && inner) {
+      base.presence = {
+        presencesCount: Array.isArray(inner.presences) ? inner.presences.length : 0,
+      };
+    }
+    return base;
+  }
 
   private getAssistantSessionConfig(sessionName: string): {
     hrdSession: string | null;
@@ -313,7 +409,7 @@ export class WahaController
           continue;
         }
         this.logger.log(
-          `[Waha Startup Recovery] Memulihkan chat customer belum terbalas di sesi ${conv.instanceName} (${conv.contact.phone}): "${lastMsg.content}"`,
+          `[Waha Startup Recovery] Memulihkan chat customer belum terbalas di sesi ${conv.instanceName} (${conv.contact.phone}) msgId=${lastMsg.id} len=${lastMsg.content?.length || 0}`,
         );
 
         const targetSender = conv.contact.phone.includes('@')
@@ -389,11 +485,13 @@ export class WahaController
     }
   }
 
+  @Throttle({ default: { ttl: 60000, limit: 15 } })
   @Post('instances')
   async createInstance(
     @Body('name') name: string,
     @Body('channelAccountId') channelAccountId?: string,
     @Body('tenantId') tenantId?: string,
+    @Body('purpose') purpose?: string,
     @Req() req?: any,
   ) {
     try {
@@ -409,20 +507,20 @@ export class WahaController
 
       const cleanName = name.trim().replace(/\s+/g, '-').toLowerCase();
 
-      const isSuper =
-        req?.user?.roles?.some((r: string) => r?.toLowerCase() === 'superadmin') ||
-        req?.user?.role?.toLowerCase() === 'superadmin';
-      const userRoles: string[] = Array.isArray(req?.user?.roles)
-        ? req.user.roles
-        : req?.user?.role
-          ? [req.user.role]
-          : [];
-      const isOperatorOrMarketing =
-        !isSuper &&
-        userRoles.some((r) =>
-          ['operator', 'marketing'].includes(String(r).toLowerCase()),
+      const isSuper = this.isSuperadmin(req);
+      const canManageAssistant = this.canAccessAssistantSessions(req);
+      const hrdSession = this.hrisAssistantRelay?.dedicatedSession?.() || null;
+      const isAssistantName =
+        cleanName.startsWith('asisten-') ||
+        Boolean(hrdSession && cleanName === hrdSession.toLowerCase());
+
+      if (purpose === 'cs' && isAssistantName) {
+        throw new BadRequestException(
+          'Nama sesi Chatbot CS tidak boleh menggunakan awalan "asisten-".',
         );
-      if (isOperatorOrMarketing && cleanName.startsWith('asisten-')) {
+      }
+
+      if (isAssistantName && !canManageAssistant) {
         throw new ForbiddenException(
           'Hanya Manager atau Administrator yang dapat membuat sesi Asisten HRD.',
         );
@@ -439,6 +537,40 @@ export class WahaController
         );
       }
 
+      if (isAssistantName) {
+        if (!effectiveTenantId) {
+          throw new BadRequestException(
+            'Sesi Asisten HRD harus terikat pada tenant tertentu.',
+          );
+        }
+        const existingAssistant = this.prisma.whatsappInstance?.findFirst
+          ? await this.prisma.whatsappInstance
+              .findFirst({
+                where: {
+                  tenantId: effectiveTenantId,
+                  instanceName: { startsWith: 'asisten-' },
+                },
+              })
+              .catch(() => null)
+          : null;
+
+        if (existingAssistant && existingAssistant.instanceName !== cleanName) {
+          throw new BadRequestException(
+            `Tenant ini sudah memiliki sesi Asisten (${existingAssistant.instanceName}). Tidak dapat membuat sesi asisten tambahan.`,
+          );
+        }
+
+        if (!existingAssistant) {
+          const expectedShort = `asisten-${effectiveTenantId.slice(0, 8).toLowerCase()}`;
+          const expectedFull = `asisten-${effectiveTenantId.toLowerCase()}`;
+          if (cleanName !== expectedShort && cleanName !== expectedFull) {
+            throw new BadRequestException(
+              `Nama sesi Asisten harus sesuai identitas tenant (${expectedShort}) dan tidak dapat dibuat bebas.`,
+            );
+          }
+        }
+      }
+
       // Cek apakah nama instance sudah digunakan oleh tenant lain atau belum tertaut
       const existing = await this.prisma.whatsappInstance.findUnique({
         where: { instanceName: cleanName },
@@ -451,7 +583,7 @@ export class WahaController
       }
 
       // ponytail: validasi batas kuota nomor WhatsApp CS per tier (sesi asisten-* terpisah)
-      if (effectiveTenantId && !cleanName.startsWith('asisten-')) {
+      if (effectiveTenantId && !isAssistantName) {
         const tenant = this.prisma.tenant?.findUnique
           ? await Promise.resolve(
               this.prisma.tenant.findUnique({
@@ -506,10 +638,7 @@ export class WahaController
     instanceName: string,
     req: any,
   ) {
-    const isSuper =
-      req?.user?.roles?.some((r: string) => r?.toLowerCase() === 'superadmin') ||
-      req?.user?.role?.toLowerCase() === 'superadmin';
-    if (isSuper) return;
+    if (this.isSuperadmin(req)) return;
 
     if (req?.user?.hasSubscription === false) {
       throw new ForbiddenException(
@@ -517,17 +646,10 @@ export class WahaController
       );
     }
 
-    const userRoles: string[] = Array.isArray(req?.user?.roles)
-      ? req.user.roles
-      : req?.user?.role
-        ? [req.user.role]
-        : [];
-    if (
-      instanceName.toLowerCase().startsWith('asisten-') &&
-      userRoles.some((r) =>
-        ['operator', 'marketing'].includes(String(r).toLowerCase()),
-      )
-    ) {
+    const { isAssistant } = this.getAssistantSessionConfig(
+      instanceName.toLowerCase(),
+    );
+    if (isAssistant && !this.canAccessAssistantSessions(req)) {
       throw new ForbiddenException(
         'Akses ditolak: Sesi Asisten HRD hanya dapat dikelola oleh Manager atau Administrator.',
       );
@@ -599,47 +721,66 @@ export class WahaController
     return this.wahaService.checkNumberExists(sessionName, clean);
   }
 
+  @Throttle({ default: { ttl: 60000, limit: 20 } })
   @Post('instances/:id/restart')
   async restartInstance(@Param('id') id: string, @Req() req: any) {
     await this.ensureInstanceBelongsToUserTenant(id, req);
     return this.wahaService.restartSession(id);
   }
 
+  @Throttle({ default: { ttl: 60000, limit: 20 } })
   @Post('instances/:id/stop')
   async stopInstance(@Param('id') id: string, @Req() req: any) {
     await this.ensureInstanceBelongsToUserTenant(id, req);
     return this.wahaService.stopSession(id);
   }
 
+  @Throttle({ default: { ttl: 60000, limit: 20 } })
   @Post('instances/:id/logout')
   async logoutInstance(@Param('id') id: string, @Req() req: any) {
     await this.ensureInstanceBelongsToUserTenant(id, req);
     return this.wahaService.logoutSession(id);
   }
 
+  @Throttle({ default: { ttl: 60000, limit: 15 } })
   @Delete('instances/:id')
   async deleteInstance(@Param('id') id: string, @Req() req: any) {
     await this.ensureInstanceBelongsToUserTenant(id, req);
 
     try {
       await this.wahaService.logoutSession(id);
-    } catch (e) {
-      this.logger.warn(
-        `Failed to logout session ${id} from WAHA, ignoring: ${e.message}`,
+    } catch (e: any) {
+      const status = e?.response?.status;
+      if (status !== 404 && status !== 422) {
+        this.logger.warn(
+          `Logout before delete for session ${id} failed (${status || e.message}), proceeding to deleteSession`,
+        );
+      }
+    }
+
+    // Hapus dari WAHA terlebih dahulu; batalkan penghapusan DB bila WAHA gagal agar tidak ada hasil parsial
+    try {
+      await this.wahaService.deleteSession(id);
+    } catch (e: any) {
+      throw new BadGatewayException(
+        `Gagal menghapus sesi ${id} di WAHA: ${e?.message || 'WAHA unavailable'}. Data riwayat di database tidak dihapus.`,
       );
     }
-    // ponytail: hapus juga dari WAHA supaya sesi tidak reconnect & membuat row orphan
-    await this.wahaService.deleteSession(id).catch(() => null);
-    await this.prisma.whatsappInstance
-      .delete({ where: { instanceName: id } })
-      .catch(() => null);
+
+    try {
+      await this.prisma.whatsappInstance.delete({ where: { instanceName: id } });
+    } catch (e: any) {
+      if (e?.code !== 'P2025') {
+        throw e;
+      }
+    }
     return { success: true };
   }
 
   @SkipThrottle()
   @Get('instances')
   async getInstances(@Req() req: any) {
-    const isSuper = req.user?.roles?.includes('superadmin');
+    const isSuper = this.isSuperadmin(req);
     const tenantId = isSuper
       ? req.query?.tenantId &&
         req.query.tenantId !== 'undefined' &&
@@ -649,7 +790,16 @@ export class WahaController
       : req.user?.tenantId;
     // SECURITY: non-superadmin tanpa tenant tidak boleh melihat semua sesi
     if (!isSuper && !tenantId) return [];
-    return this.wahaService.getSessions(tenantId);
+    const sessions = await this.wahaService.getSessions(tenantId);
+    if (!this.canAccessAssistantSessions(req) && Array.isArray(sessions)) {
+      return sessions.filter(
+        (s: any) =>
+          !this.getAssistantSessionConfig(
+            String(s?.instanceName || s?.name || '').toLowerCase(),
+          ).isAssistant,
+      );
+    }
+    return sessions;
   }
 
   // Endpoint baru: ambil langsung dari database (bukan dari WAHA API)
@@ -657,7 +807,8 @@ export class WahaController
   @SkipThrottle()
   @Get('instances/db')
   async getInstancesFromDb(@Req() req: any) {
-    const isSuper = req.user?.roles?.includes('superadmin');
+    const isSuper = this.isSuperadmin(req);
+    const canSeeAssistant = this.canAccessAssistantSessions(req);
     const tenantId = isSuper
       ? req.query?.tenantId &&
         req.query.tenantId !== 'undefined' &&
@@ -669,13 +820,28 @@ export class WahaController
     // SECURITY: non-superadmin tanpa tenant tidak boleh melihat semua instance
     if (!isSuper && !tenantId) return [];
 
+    const { hrdSession } = this.getAssistantSessionConfig('');
     // Jika non-superadmin atau ada tenantId, filter hanya instance untuk tenant tersebut
     const where: any = tenantId ? { tenantId } : {};
+    if (!canSeeAssistant) {
+      where.AND = [
+        { instanceName: { not: { startsWith: 'asisten-' } } },
+        ...(hrdSession ? [{ instanceName: { not: hrdSession } }] : []),
+      ];
+    }
 
-    const instances = await this.prisma.whatsappInstance.findMany({
+    const rawInstances = await this.prisma.whatsappInstance.findMany({
       where,
       orderBy: { createdAt: 'desc' },
     });
+    const instances = canSeeAssistant
+      ? rawInstances
+      : rawInstances.filter(
+          (inst) =>
+            !this.getAssistantSessionConfig(
+              String(inst?.instanceName || '').toLowerCase(),
+            ).isAssistant,
+        );
 
     return Promise.all(
       instances.map(async (inst) => {
@@ -696,24 +862,36 @@ export class WahaController
         }
         const estimatedCostIdr = Math.round((sessionTokens / 1000) * 2.56);
 
+        const lastWebhook = this.prisma.webhookLog?.findFirst
+          ? await Promise.resolve(
+              this.prisma.webhookLog.findFirst({
+                where: { instanceName: inst.instanceName },
+                orderBy: { createdAt: 'desc' },
+                select: { event: true, createdAt: true },
+              }),
+            ).catch(() => null)
+          : null;
+
         return {
           ...inst,
           messagesCount: botMessages.length,
           tokensUsed: sessionTokens,
           estimatedCostIdr,
+          lastWebhookAt: lastWebhook?.createdAt ?? null,
+          lastWebhookEvent: lastWebhook?.event ?? null,
         };
       }),
     );
   }
 
-  @SkipThrottle()
+  @Throttle({ default: { ttl: 60000, limit: 60 } })
   @Get('instances/:id/status')
   async getInstanceStatus(@Param('id') id: string, @Req() req: any) {
     await this.ensureInstanceBelongsToUserTenant(id, req);
     return this.wahaService.getSession(id);
   }
 
-  @SkipThrottle()
+  @Throttle({ default: { ttl: 60000, limit: 30 } })
   @Get('instances/:id/qr')
   async getQrCode(
     @Param('id') id: string,
@@ -721,6 +899,12 @@ export class WahaController
     @Res() res: any,
   ) {
     await this.ensureInstanceBelongsToUserTenant(id, req);
+    res.setHeader(
+      'Cache-Control',
+      'no-store, no-cache, must-revalidate, private',
+    );
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     try {
       const qrBuffer = await this.wahaService.getQrCode(id);
       res.setHeader('Content-Type', 'image/png');
@@ -888,7 +1072,7 @@ export class WahaController
     return { success: true, messageId: dbMsg.id };
   }
 
-  @SkipThrottle()
+  @Throttle({ default: { ttl: 60000, limit: 30 } })
   @Get('instances/:id/logs')
   async getLogs(@Param('id') id: string, @Req() req: any) {
     // SECURITY (Issue 12): Pastikan instance milik tenant pemanggil (kecuali superadmin)
@@ -945,28 +1129,12 @@ export class WahaController
     ) {
       const querySecret = req?.query?.secret;
       const isSecretMatch =
-        headerSecret === configuredSecret || querySecret === configuredSecret;
+        this.isSafeSecretMatch(headerSecret, configuredSecret) ||
+        this.isSafeSecretMatch(querySecret, configuredSecret);
 
-      // ponytail: hanya bypass secret untuk request container-to-container internal tanpa header proxy
-      const hasProxyHeaders = Boolean(
-        req?.headers?.['x-forwarded-for'] ||
-          req?.headers?.['x-forwarded-host'] ||
-          req?.headers?.['x-real-ip'] ||
-          req?.headers?.['cf-connecting-ip'],
-      );
-      const clientIp = (req?.ip || req?.connection?.remoteAddress || '').replace(/^.*:/, '');
-      const isInternalNetwork =
-        !hasProxyHeaders &&
-        (clientIp === '127.0.0.1' ||
-          clientIp === 'localhost' ||
-          clientIp === '::1' ||
-          /^10\./.test(clientIp) ||
-          /^172\.(1[6-9]|2\d|3[01])\./.test(clientIp) ||
-          /^192\.168\./.test(clientIp));
-
-      if (!isSecretMatch && !isInternalNetwork) {
+      if (!isSecretMatch) {
         this.logger.warn(
-          `[WAHA Webhook] Akses ditolak (Secret tidak cocok dari IP eksternal: ${req?.ip || 'unknown'})`,
+          `[WAHA Webhook] Akses ditolak (Secret tidak cocok/hilang dari IP: ${req?.ip || 'unknown'})`,
         );
         throw new ForbiddenException('Invalid or missing webhook secret');
       }
@@ -1043,6 +1211,10 @@ export class WahaController
       const sender = message?.from;
       const text = message?.body;
       const mediaUrl = message?.mediaUrl; // Mock CLI image passing
+      const msgId = message?.id?._serialized || message?.id || '-';
+      const bodyLen = typeof text === 'string' ? text.length : 0;
+      const hasMedia = Boolean(message?.hasMedia || mediaUrl || message?.media?.url);
+      const msgType = message?.type || 'text';
       const timestamp = message?.timestamp
         ? new Date(message.timestamp * 1000).toLocaleString('id-ID', {
             timeZone: 'Asia/Jakarta',
@@ -1050,30 +1222,30 @@ export class WahaController
         : new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' });
       if (message?.fromMe) {
         this.logger.log(
-          `\n[WAHA BALASAN BOT KELUAR] Waktu: ${timestamp} | Sesi: ${payload.session} | Ke: ${message?.to || sender} | Isi:\n"${text}"\n`,
+          `[WAHA BALASAN BOT KELUAR] Waktu: ${timestamp} | Sesi: ${sessionName} | Ke: ${message?.to || sender} | MsgId=${msgId} | Tipe=${msgType} | Len=${bodyLen} | HasMedia=${hasMedia}`,
         );
       } else {
         this.logger.log(
-          `\n[WAHA PESAN BARU - WHATSAPP] Waktu: ${timestamp} | Dari: ${sender} | Isi: "${text}"\n`,
+          `[WAHA PESAN BARU - WHATSAPP] Waktu: ${timestamp} | Sesi: ${sessionName} | Dari: ${sender} | MsgId=${msgId} | Tipe=${msgType} | Len=${bodyLen} | HasMedia=${hasMedia}`,
         );
       }
     } else {
       this.logger.debug(`Received WAHA webhook event: ${payload?.event}`);
     }
 
-    // Log every event into webhook_logs
-    if (payload?.session && payload?.event) {
+    // Log metadata minimum event ke webhook_logs (tanpa body pesan/payload mentah media)
+    if (sessionName && sessionName !== 'unknown' && payload?.event) {
       await this.prisma.webhookLog
         .create({
           data: {
-            instanceName: payload.session,
+            instanceName: sessionName,
             event: payload.event,
-            payload: payload,
+            payload: this.sanitizeWebhookLogPayload(payload, sessionName),
           },
         })
         .catch((e) =>
           this.logger.warn(
-            `Failed to create webhookLog for ${payload.session}: ${e.message}`,
+            `Failed to create webhookLog for ${sessionName}: ${e.message}`,
           ),
         );
     }
@@ -2262,6 +2434,15 @@ export class WahaController
           );
         }
         const updateData: any = { status: status };
+        const mePhone = payload.payload?.me?.id
+          ? String(payload.payload.me.id).replace(/@(c\.us|s\.whatsapp\.net)$/i, '')
+          : null;
+        if (mePhone) {
+          updateData.phone = mePhone;
+        }
+        if (payload.payload?.me?.pushName) {
+          updateData.profileName = payload.payload.me.pushName;
+        }
         if (status === 'STOPPED') {
           updateData.lastConnectedAt = null; // or keep it and use disconnectedAt for WhatsappSession
         } else if (status === 'WORKING') {
@@ -2281,6 +2462,19 @@ export class WahaController
           .catch((e) =>
             this.logger.warn(`Failed to update status for ${sessionName}`),
           );
+        if (
+          status === 'WORKING' &&
+          mePhone &&
+          typeof this.wahaService?.reconcileSameTenantHistory === 'function'
+        ) {
+          await this.wahaService
+            .reconcileSameTenantHistory(sessionName, mePhone)
+            .catch((e) =>
+              this.logger.warn(
+                `Failed same-tenant reconcile for ${sessionName}: ${e?.message || e}`,
+              ),
+            );
+        }
 
         // ponytail: notifikasi telegram jika sesi WA putus (STOPPED/FAILED), cooldown per session agar anti-spam
         if (isFirstDelivery && isDisconnectEvent) {

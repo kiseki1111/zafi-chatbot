@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -10,8 +10,10 @@ import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import {
   Smartphone, RefreshCw, QrCode, LogOut, CheckCircle2,
-  XCircle, AlertTriangle, ShieldCheck, Power, Search,
+  XCircle, AlertTriangle, ShieldCheck, Power, Search, Activity,
 } from "lucide-react";
+
+const MAX_STATUS_POLL_MS = 180_000;
 
 interface InstanceItem {
   id?: string;
@@ -24,6 +26,8 @@ interface InstanceItem {
   messagesCount?: number;
   tokensUsed?: number;
   estimatedCostIdr?: number;
+  lastWebhookAt?: string | null;
+  lastWebhookEvent?: string | null;
   dbStats?: any;
 }
 
@@ -36,12 +40,19 @@ export function WahaMonitorPage() {
   const [connectingSession, setConnectingSession] = useState<string | null>(null);
   const [connectedSession, setConnectedSession] = useState<{ id: string; phone?: string; name?: string } | null>(null);
   const [actionLoading, setActionLoading] = useState<Record<string, boolean>>({});
+  const qrOpenRef = useRef(false);
+  useEffect(() => {
+    qrOpenRef.current = Boolean(qrCodeData);
+  }, [qrCodeData]);
 
   const fetchInstances = async () => {
     setLoading(true);
     try {
       // Superadmin request tanpa filter tenantId mengambil semua sesi
       const res = await fetch("/api/v1/waha/instances");
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
       const json = await res.json();
       const list = Array.isArray(json?.data) ? json.data : Array.isArray(json) ? json : [];
       setInstances(list);
@@ -56,15 +67,39 @@ export function WahaMonitorPage() {
     fetchInstances();
   }, []);
 
-  // Polling status koneksi WhatsApp saat QR aktif atau saat modal ditutup di latar belakang
+  // Bounded polling status koneksi WhatsApp saat QR aktif atau saat modal ditutup di latar belakang
   useEffect(() => {
     if (!connectingSession) return;
 
     let isMounted = true;
+    let consecutiveErrors = 0;
+    const deadline = Date.now() + MAX_STATUS_POLL_MS;
+
     const interval = setInterval(async () => {
+      if (Date.now() >= deadline) {
+        clearInterval(interval);
+        if (isMounted) setConnectingSession(null);
+        return;
+      }
+      if (typeof document !== "undefined" && document.hidden) {
+        return;
+      }
       try {
         const res = await fetch(`/api/v1/waha/instances/${connectingSession}/status`);
-        if (!res.ok) return;
+        if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 429) {
+          clearInterval(interval);
+          if (isMounted) setConnectingSession(null);
+          return;
+        }
+        if (!res.ok) {
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 5) {
+            clearInterval(interval);
+            if (isMounted) setConnectingSession(null);
+          }
+          return;
+        }
+        consecutiveErrors = 0;
         const data = await res.json();
         const status = (data?.status || "").toUpperCase();
 
@@ -81,7 +116,7 @@ export function WahaMonitorPage() {
             name: profileName,
           });
 
-          if (!qrCodeData) {
+          if (!qrOpenRef.current) {
             toast.success("WhatsApp Berhasil Terhubung", {
               description: `Nomor WhatsApp ${phone ? "(+" + phone + ")" : ""} pada sesi "${connectingSession}" sudah aktif.`,
               duration: 7000,
@@ -91,27 +126,41 @@ export function WahaMonitorPage() {
           setConnectingSession(null);
           fetchInstances();
         }
-      } catch (err) {}
-    }, 2500);
+      } catch {
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) {
+          clearInterval(interval);
+          if (isMounted) setConnectingSession(null);
+        }
+      }
+    }, 3000);
 
     return () => {
       isMounted = false;
       clearInterval(interval);
     };
-  }, [connectingSession, qrCodeData]);
+  }, [connectingSession]);
 
   const handleScanQR = async (sessionName: string) => {
     try {
       setConnectingSession(sessionName);
       setConnectedSession(null);
-      const res = await fetch(`/api/v1/waha/instances/${sessionName}/qr?t=${Date.now()}`);
+      const res = await fetch(`/api/v1/waha/instances/${sessionName}/qr?t=${Date.now()}`, {
+        cache: "no-store",
+      });
       if (res.ok) {
         const blob = await res.blob();
-        setQrCodeData({ id: sessionName, url: URL.createObjectURL(blob) });
+        const url = URL.createObjectURL(blob);
+        setQrCodeData((prev) => {
+          if (prev?.url) URL.revokeObjectURL(prev.url);
+          return { id: sessionName, url };
+        });
       } else {
+        setConnectingSession(null);
         toast.info("QR Code belum siap. Coba klik Restart Sesi terlebih dahulu.");
       }
     } catch {
+      setConnectingSession(null);
       toast.error("Gagal mengambil QR Code");
     }
   };
@@ -142,11 +191,15 @@ export function WahaMonitorPage() {
     const sessionName = sessionToLogout;
     setActionLoading((prev) => ({ ...prev, [sessionName]: true }));
     try {
-      await fetch(`/api/v1/waha/instances/${sessionName}/logout`, { method: "POST" });
+      const res = await fetch(`/api/v1/waha/instances/${sessionName}/logout`, { method: "POST" });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.message || "Gagal memutuskan sesi");
+      }
       toast.success(`Sesi ${sessionName} berhasil diputuskan`);
       fetchInstances();
-    } catch {
-      toast.error("Gagal memutuskan sesi");
+    } catch (err: any) {
+      toast.error(err?.message || "Gagal memutuskan sesi");
     } finally {
       setActionLoading((prev) => ({ ...prev, [sessionName]: false }));
       setSessionToLogout(null);
@@ -268,12 +321,25 @@ export function WahaMonitorPage() {
                       )}
                       {profileName && <span>· {profileName}</span>}
                     </p>
-                    <div className="flex items-center gap-2.5 text-[11px] text-muted-foreground font-mono mt-1">
+                    <div className="flex items-center gap-2.5 text-[11px] text-muted-foreground font-mono mt-1 flex-wrap">
                       <span>Pesan: {(inst.messagesCount ?? inst.dbStats?.messagesCount ?? 0).toLocaleString()}</span>
                       <span>•</span>
                       <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
                         Token: {(inst.tokensUsed ?? inst.dbStats?.tokensUsed ?? 0).toLocaleString()} tk (~Rp {(inst.estimatedCostIdr ?? inst.dbStats?.estimatedCostIdr ?? 0).toLocaleString()})
                       </span>
+                      {(inst.lastWebhookAt ?? inst.dbStats?.lastWebhookAt) && (
+                        <>
+                          <span>•</span>
+                          <span className="font-sans inline-flex items-center gap-1">
+                            <Activity className="h-3 w-3 text-emerald-600/80" />
+                            {inst.lastWebhookEvent ?? inst.dbStats?.lastWebhookEvent ?? "event"} ·{" "}
+                            {new Date(inst.lastWebhookAt ?? inst.dbStats?.lastWebhookAt).toLocaleTimeString("id-ID", {
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}
+                          </span>
+                        </>
+                      )}
                     </div>
                   </div>
                 </div>

@@ -920,7 +920,7 @@ export function ChatbotPage() {
   useEffect(() => {
     const query = user?.tenantId && user.role !== 'superadmin' ? `?tenantId=${user.tenantId}` : '';
     fetch(`/api/v1/waha/instances${query}`)
-      .then(res => res.json())
+      .then(res => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
       .then(data => {
          let sessionsData = data;
          if (data && data.data && Array.isArray(data.data)) {
@@ -928,9 +928,23 @@ export function ChatbotPage() {
          }
          let mapped: any[] = [];
          if (Array.isArray(sessionsData)) {
+           // Pertahankan sesi CS yang sedang terputus agar riwayat chat tetap bisa dilihat;
+           // hanya kecualikan sesi asisten internal (`asisten-*`). Prioritaskan sesi WORKING di urutan atas.
            mapped = sessionsData
-             .filter((d: any) => d.status?.toLowerCase() === 'working')
-             .map((d: any) => ({ id: d.name, name: d.name, status: d.status?.toLowerCase() || 'stopped' }));
+             .filter((d: any) => {
+               const sName = String(d?.instanceName || d?.name || '').toLowerCase();
+               return sName && !sName.startsWith('asisten-');
+             })
+             .map((d: any) => ({
+               id: d.instanceName || d.name,
+               name: d.name || d.instanceName,
+               status: d.status?.toLowerCase() || 'stopped',
+             }))
+             .sort((a, b) => {
+               const aWorking = a.status === 'working' || a.status === 'connected' ? 0 : 1;
+               const bWorking = b.status === 'working' || b.status === 'connected' ? 0 : 1;
+               return aWorking - bWorking;
+             });
          }
          // ponytail: jika hanya 1 sesi, otomatis pilih langsung
          setSessions(mapped);

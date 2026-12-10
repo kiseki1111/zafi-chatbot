@@ -118,7 +118,9 @@ export function FollowupPage() {
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         const list = Array.isArray(data) ? data : data?.data || [];
-        const names = list.map((i: any) => i.instanceName).filter(Boolean);
+        const names = list
+          .map((i: any) => i.instanceName)
+          .filter((n: any) => Boolean(n) && !String(n).startsWith("asisten-"));
         if (names.length > 0) {
           setInstances(names);
           setQueueForm((prev) => ({ ...prev, instanceName: names[0] }));

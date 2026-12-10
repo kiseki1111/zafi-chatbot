@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
 import axios from 'axios';
 import { ConfigService } from '@nestjs/config';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../core/prisma/prisma.service';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -13,6 +14,34 @@ export class WahaService implements OnApplicationBootstrap {
   private isAutoRestoring = false;
   // ponytail: endpoint /contacts/about rusak di WEBJS engine tertentu; cooldown agar tidak spam 500
   private contactAboutDisabledUntil = 0;
+  private readonly reconcileChains = new Map<string, Promise<any>>();
+
+  private formatSafeSendError(error: any): string {
+    const rawStatus = error?.response?.status;
+    const status =
+      typeof rawStatus === 'number' && Number.isFinite(rawStatus)
+        ? rawStatus
+        : undefined;
+    const rawCode = typeof error?.code === 'string' ? error.code.trim() : '';
+    const code = /^[A-Z0-9_.-]{1,64}$/i.test(rawCode) ? rawCode : '';
+    let responseLen = 0;
+    if (error?.response?.data !== undefined) {
+      try {
+        responseLen =
+          typeof error.response.data === 'string'
+            ? error.response.data.length
+            : JSON.stringify(error.response.data).length;
+      } catch {
+        responseLen = 0;
+      }
+    }
+    const parts = [
+      status !== undefined ? `status=${status}` : null,
+      code ? `code=${code}` : null,
+      responseLen > 0 ? `responseLen=${responseLen}` : null,
+    ].filter(Boolean);
+    return parts.join(' ') || 'unknown error';
+  }
 
   constructor(
     private readonly configService: ConfigService,
@@ -392,6 +421,292 @@ export class WahaService implements OnApplicationBootstrap {
     }
   }
 
+  public normalizePhoneDigits(raw?: string | null): string {
+    if (!raw) return '';
+    const cleaned = String(raw)
+      .replace(/@(c\.us|s\.whatsapp\.net|lid|broadcast)$/i, '')
+      .replace(/:\d+$/, '')
+      .replace(/\D/g, '');
+    return cleaned.length >= 7 ? cleaned : '';
+  }
+
+  private async getLastWebhookSummary(instanceName: string): Promise<{
+    lastWebhookAt: Date | null;
+    lastWebhookEvent: string | null;
+  }> {
+    if (!this.prisma.webhookLog?.findFirst) {
+      return { lastWebhookAt: null, lastWebhookEvent: null };
+    }
+    const last = await this.prisma.webhookLog
+      .findFirst({
+        where: { instanceName },
+        orderBy: { createdAt: 'desc' },
+        select: { event: true, createdAt: true },
+      })
+      .catch(() => null);
+    return {
+      lastWebhookAt: last?.createdAt ?? null,
+      lastWebhookEvent: last?.event ?? null,
+    };
+  }
+
+  /**
+   * Rekonsiliasi riwayat percakapan saat sesi CS baru menautkan nomor WhatsApp yang sama
+   * dengan sesi CS non-aktif sebelumnya di TENANT YANG SAMA.
+   * Tidak pernah menggabungkan data lintas-tenant atau sesi asisten-*.
+   * Seluruh pembacaan dan revalidasi target/sumber dilakukan di dalam transaksi Serializable
+   * dengan row-level lock bersyarat tenantId agar transfer tenant bersamaan selalu abort/aman.
+   */
+  async reconcileSameTenantHistory(
+    targetInstanceName: string,
+    rawPhone?: string | null,
+  ): Promise<{ reconciled: number; sourceInstances: string[] }> {
+    const normalizedPhone = this.normalizePhoneDigits(rawPhone);
+    if (
+      !targetInstanceName ||
+      targetInstanceName.toLowerCase().startsWith('asisten-') ||
+      !normalizedPhone ||
+      !this.prisma.whatsappInstance?.findUnique ||
+      !this.prisma.whatsappInstance?.findMany ||
+      !this.prisma.conversation?.findMany
+    ) {
+      return { reconciled: 0, sourceInstances: [] };
+    }
+
+    const executeReconcile = async () => {
+      const runInTx = async (tx: any) => {
+        // Baca & kunci target di dalam transaksi (tidak pernah memakai snapshot sebelum lock)
+        const targetInstance = await tx.whatsappInstance
+          .findUnique({ where: { instanceName: targetInstanceName } })
+          .catch(() => null);
+        // Isolasi ketat: jangan pernah menggabungkan sesi tanpa tenantId atau nomor target berbeda
+        if (
+          !targetInstance ||
+          !targetInstance.tenantId ||
+          this.normalizePhoneDigits(targetInstance.phone) !== normalizedPhone
+        ) {
+          return { reconciled: 0, sourceInstances: [], tenantId: null as string | null };
+        }
+        const expectedTenantId: string = targetInstance.tenantId;
+
+        // Pada PostgreSQL, UPDATE bersyarat tenant_id + phone mengakuisisi row lock sampai transaksi commit
+        // dan memicu rollback/serialization conflict bila tenantId atau phone target baru saja berubah.
+        if (tx.whatsappInstance?.updateMany) {
+          const lockedTarget = await tx.whatsappInstance.updateMany({
+            where: {
+              instanceName: targetInstance.instanceName,
+              tenantId: expectedTenantId,
+              phone: targetInstance.phone,
+            },
+            data: { updatedAt: new Date() },
+          });
+          if (lockedTarget?.count !== 1) {
+            throw new Error(
+              `Abort reconcile: target tenantId or phone changed for ${targetInstance.instanceName}`,
+            );
+          }
+        }
+
+        const siblings = await tx.whatsappInstance
+          .findMany({
+            where: {
+              tenantId: expectedTenantId,
+              instanceName: { not: targetInstance.instanceName },
+            },
+          })
+          .catch(() => []);
+
+        const matchingSources = siblings.filter(
+          (s: any) =>
+            s.tenantId === expectedTenantId &&
+            !String(s.instanceName || '').toLowerCase().startsWith('asisten-') &&
+            s.status !== 'WORKING' &&
+            this.normalizePhoneDigits(s.phone) === normalizedPhone,
+        );
+
+        if (matchingSources.length === 0) {
+          return { reconciled: 0, sourceInstances: [], tenantId: expectedTenantId };
+        }
+
+        let totalMoved = 0;
+        const sourceInstances: string[] = [];
+
+        for (const source of matchingSources) {
+          // Kunci & revalidasi setiap sumber masih berada pada tenantId, phone, dan status yang diseleksi
+          if (tx.whatsappInstance?.updateMany) {
+            const lockedSource = await tx.whatsappInstance.updateMany({
+              where: {
+                instanceName: source.instanceName,
+                tenantId: expectedTenantId,
+                phone: source.phone,
+                status: source.status,
+              },
+              data: { updatedAt: new Date() },
+            });
+            if (lockedSource?.count !== 1) {
+              throw new Error(
+                `Abort reconcile: source state changed for ${source.instanceName}`,
+              );
+            }
+          }
+
+          // Revalidasi target & sumber tepat sebelum memindahkan percakapan
+          const verifiedTarget = await tx.whatsappInstance
+            .findUnique({ where: { instanceName: targetInstance.instanceName } })
+            .catch(() => null);
+          if (
+            !verifiedTarget ||
+            verifiedTarget.tenantId !== expectedTenantId ||
+            this.normalizePhoneDigits(verifiedTarget.phone) !== normalizedPhone
+          ) {
+            throw new Error(
+              `Abort reconcile: target state changed before move for ${targetInstance.instanceName}`,
+            );
+          }
+
+          const verifiedSource = await tx.whatsappInstance
+            .findUnique({ where: { instanceName: source.instanceName } })
+            .catch(() => null);
+          if (
+            !verifiedSource ||
+            verifiedSource.tenantId !== expectedTenantId ||
+            verifiedSource.status === 'WORKING' ||
+            verifiedSource.status !== source.status ||
+            this.normalizePhoneDigits(verifiedSource.phone) !== normalizedPhone
+          ) {
+            throw new Error(
+              `Abort reconcile: source state changed before move for ${source.instanceName}`,
+            );
+          }
+
+          const sourceConvs = await tx.conversation.findMany({
+            where: { instanceName: source.instanceName },
+          });
+          if (!Array.isArray(sourceConvs) || sourceConvs.length === 0) continue;
+
+          sourceInstances.push(source.instanceName);
+          for (const conv of sourceConvs) {
+            if (conv.instanceName === targetInstance.instanceName) continue;
+
+            const existingTarget = await tx.conversation.findUnique({
+              where: {
+                instanceName_contactId: {
+                  instanceName: targetInstance.instanceName,
+                  contactId: conv.contactId,
+                },
+              },
+            });
+
+            if (existingTarget?.id === conv.id) {
+              continue;
+            }
+
+            if (!existingTarget) {
+              await tx.conversation.update({
+                where: { id: conv.id },
+                data: { instanceName: targetInstance.instanceName },
+              });
+              totalMoved++;
+            } else {
+              await tx.message.updateMany({
+                where: { conversationId: conv.id },
+                data: { conversationId: existingTarget.id },
+              });
+              if (tx.note?.updateMany) {
+                await tx.note.updateMany({
+                  where: { conversationId: conv.id },
+                  data: { conversationId: existingTarget.id },
+                });
+              }
+              if (tx.conversationAssignment?.updateMany) {
+                await tx.conversationAssignment.updateMany({
+                  where: { conversationId: conv.id },
+                  data: { conversationId: existingTarget.id },
+                });
+              }
+              if (tx.aiSession?.updateMany) {
+                await tx.aiSession.updateMany({
+                  where: { conversationId: conv.id },
+                  data: { conversationId: existingTarget.id },
+                });
+              }
+              if (
+                conv.lastMessageAt &&
+                existingTarget.lastMessageAt &&
+                new Date(conv.lastMessageAt) > new Date(existingTarget.lastMessageAt)
+              ) {
+                await tx.conversation.update({
+                  where: { id: existingTarget.id },
+                  data: { lastMessageAt: conv.lastMessageAt },
+                });
+              }
+              await tx.conversation.delete({ where: { id: conv.id } });
+              totalMoved++;
+            }
+          }
+
+          if (tx.followUp?.findMany) {
+            const sourceFollowUps = await tx.followUp.findMany({
+              where: { instanceName: source.instanceName },
+            });
+            for (const fu of sourceFollowUps) {
+              if (fu.instanceName === targetInstance.instanceName) continue;
+              const dup = await tx.followUp.findUnique({
+                where: {
+                  contactId_instanceName: {
+                    contactId: fu.contactId,
+                    instanceName: targetInstance.instanceName,
+                  },
+                },
+              });
+              if (dup?.id === fu.id) continue;
+              if (!dup) {
+                await tx.followUp.update({
+                  where: { id: fu.id },
+                  data: { instanceName: targetInstance.instanceName },
+                });
+              } else {
+                await tx.followUp.delete({ where: { id: fu.id } });
+              }
+            }
+          }
+        }
+
+        return { reconciled: totalMoved, sourceInstances, tenantId: expectedTenantId };
+      };
+
+      const txResult =
+        typeof (this.prisma as any).$transaction === 'function'
+          ? await (this.prisma as any).$transaction(runInTx, {
+              isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+            })
+          : await runInTx(this.prisma);
+
+      if (txResult.reconciled > 0) {
+        this.logger.log(
+          `[WAHA Reconcile] Memindahkan ${txResult.reconciled} percakapan ke sesi ${targetInstanceName} dari [${txResult.sourceInstances.join(', ')}] (tenant=${txResult.tenantId})`,
+        );
+      }
+      return {
+        reconciled: txResult.reconciled,
+        sourceInstances: txResult.sourceInstances,
+      };
+    };
+
+    // Serialisasi in-process per targetInstanceName agar pembacaan/validasi selalu terjadi di dalam lock & transaksi
+    const lockKey = targetInstanceName;
+    const prev = this.reconcileChains.get(lockKey) || Promise.resolve();
+    const current = prev.catch(() => undefined).then(() => executeReconcile());
+    this.reconcileChains.set(lockKey, current);
+    try {
+      return await current;
+    } finally {
+      if (this.reconcileChains.get(lockKey) === current) {
+        this.reconcileChains.delete(lockKey);
+      }
+    }
+  }
+
   async getSessions(tenantId?: string): Promise<any> {
     try {
       let wahaSessions: any[] = [];
@@ -446,6 +761,7 @@ export class WahaService implements OnApplicationBootstrap {
             const estimatedCostIdr = Math.round((sessionTokens / 1000) * 2.56);
 
             const cleanPhone = (inst.phone || '').replace(/@(c\.us|s\.whatsapp\.net)$/i, '');
+            const webhookSummary = await this.getLastWebhookSummary(inst.instanceName);
             return {
               name: inst.instanceName,
               instanceName: inst.instanceName,
@@ -458,11 +774,13 @@ export class WahaService implements OnApplicationBootstrap {
               messagesCount: botMessages.length,
               tokensUsed: sessionTokens,
               estimatedCostIdr,
+              ...webhookSummary,
               dbStats: {
                 ...inst,
                 messagesCount: botMessages.length,
                 tokensUsed: sessionTokens,
                 estimatedCostIdr,
+                ...webhookSummary,
               },
             };
           }),
@@ -483,7 +801,7 @@ export class WahaService implements OnApplicationBootstrap {
 
       const mergedSessions = await Promise.all(
         wahaSessions.map(async (ws) => {
-          // ponytail: simpan nomor bersih tanpa suffix @c.us agar UI tidak menampilkan JID mentah
+          // ponytail: simpan nomor bersih tanpa suffix @c.us; jangan hapus phone lama saat sesi STOPPED/FAILED
           const storedPhone = ws.me?.id
             ? String(ws.me.id).replace(/@(c\.us|s\.whatsapp\.net)$/i, '')
             : null;
@@ -497,10 +815,19 @@ export class WahaService implements OnApplicationBootstrap {
               where: { instanceName: ws.name },
               data: {
                 status: ws.status,
-                phone: storedPhone,
-                profileName: ws.me?.pushName,
+                ...(storedPhone ? { phone: storedPhone } : {}),
+                ...(ws.me?.pushName ? { profileName: ws.me.pushName } : {}),
+                ...(ws.status === 'WORKING' ? { lastConnectedAt: new Date() } : {}),
               },
             });
+            if (ws.status === 'WORKING' && storedPhone) {
+              await this.reconcileSameTenantHistory(ws.name, storedPhone).catch(
+                (err) =>
+                  this.logger.warn(
+                    `Reconcile skipped for ${ws.name}: ${err?.message || err}`,
+                  ),
+              );
+            }
           } else {
             instance = {
               id: `waha-${ws.name}`,
@@ -533,6 +860,7 @@ export class WahaService implements OnApplicationBootstrap {
           const rawPhone = ws.me?.id || instance.phone || null;
           const cleanPhone = rawPhone ? rawPhone.replace(/@(c\.us|s\.whatsapp\.net)$/i, '') : null;
           const profileName = ws.me?.pushName || instance.profileName || null;
+          const webhookSummary = await this.getLastWebhookSummary(ws.name);
 
           return {
             ...this.sessionWithoutConfig(ws),
@@ -544,11 +872,13 @@ export class WahaService implements OnApplicationBootstrap {
             messagesCount: botMessages.length,
             tokensUsed: sessionTokens,
             estimatedCostIdr,
+            ...webhookSummary,
             dbStats: {
               ...instance,
               messagesCount: botMessages.length,
               tokensUsed: sessionTokens,
               estimatedCostIdr,
+              ...webhookSummary,
             },
           };
         }),
@@ -572,7 +902,36 @@ export class WahaService implements OnApplicationBootstrap {
         `${this.baseUrl}/api/sessions/${sessionName}`,
         { headers: this.getHeaders(), timeout: 2000 },
       );
-      return this.sessionWithoutConfig(response.data);
+      const sanitized = this.sessionWithoutConfig(response.data);
+      const status = String(sanitized?.status || '').toUpperCase();
+      const storedPhone = sanitized?.me?.id
+        ? String(sanitized.me.id).replace(/@(c\.us|s\.whatsapp\.net)$/i, '')
+        : null;
+      if (status && this.prisma.whatsappInstance?.updateMany) {
+        try {
+          await Promise.resolve(
+            this.prisma.whatsappInstance.updateMany({
+              where: { instanceName: sessionName },
+              data: {
+                status: sanitized.status,
+                ...(storedPhone ? { phone: storedPhone } : {}),
+                ...(sanitized?.me?.pushName
+                  ? { profileName: sanitized.me.pushName }
+                  : {}),
+                ...(status === 'WORKING' ? { lastConnectedAt: new Date() } : {}),
+              },
+            }),
+          ).catch(() => null);
+          if (status === 'WORKING' && storedPhone) {
+            await this.reconcileSameTenantHistory(sessionName, storedPhone).catch(
+              () => null,
+            );
+          }
+        } catch {
+          // best-effort DB status sync
+        }
+      }
+      return sanitized;
     } catch {
       try {
         const db = await this.prisma.whatsappInstance.findUnique({
@@ -638,10 +997,11 @@ export class WahaService implements OnApplicationBootstrap {
 
       const resData = response.data || {};
       const wahaMsgId = resData.id?._serialized || resData.id || 'OK';
-      const wahaBody = resData.body || text;
+      const msgLen = typeof (resData.body || text) === 'string'
+        ? (resData.body || text).length
+        : 0;
       this.logger.log(
-        `\n[WAHA KONFIRMASI TERKIRIM] Sesi: "${sessionName}" | Ke: ${chatId} | ID Pesan: ${wahaMsgId}\n` +
-          `[RESPON DARI WAHA]:\n"${wahaBody}"\n`,
+        `[WAHA KONFIRMASI TERKIRIM] Sesi: "${sessionName}" | Ke: ${chatId} | ID Pesan: ${wahaMsgId} | Panjang: ${msgLen} karakter`,
       );
 
       // Increment messagesSent
@@ -658,10 +1018,9 @@ export class WahaService implements OnApplicationBootstrap {
 
       return response.data;
     } catch (error) {
-      const errorDetail = error.response?.data
-        ? JSON.stringify(error.response.data)
-        : error.message;
-      this.logger.error(`Failed to send message: ${errorDetail}`);
+      this.logger.error(
+        `Failed to send message (${this.formatSafeSendError(error)})`,
+      );
 
       // Increment messagesFailed
       await this.prisma.whatsappInstance
@@ -902,11 +1261,8 @@ export class WahaService implements OnApplicationBootstrap {
 
       return response.data;
     } catch (error) {
-      const errorDetail = error.response?.data
-        ? JSON.stringify(error.response.data)
-        : error.message;
       this.logger.error(
-        `Failed to send image. URL=${imageUrl} | Error: ${errorDetail}`,
+        `Failed to send image (${this.formatSafeSendError(error)})`,
       );
 
       await this.prisma.whatsappInstance
@@ -1030,11 +1386,8 @@ export class WahaService implements OnApplicationBootstrap {
 
       return response.data;
     } catch (error: any) {
-      const errorDetail = error.response?.data
-        ? JSON.stringify(error.response.data)
-        : error.message;
       this.logger.error(
-        `Failed to send document. URL=${documentUrl} | Error: ${errorDetail}`,
+        `Failed to send document (${this.formatSafeSendError(error)})`,
       );
       throw error;
     }
@@ -1149,11 +1502,8 @@ export class WahaService implements OnApplicationBootstrap {
 
       return response.data;
     } catch (error: any) {
-      const errorDetail = error.response?.data
-        ? JSON.stringify(error.response.data)
-        : error.message;
       this.logger.error(
-        `Failed to send video file. URL=${videoUrl} | Error: ${errorDetail}`,
+        `Failed to send video file (${this.formatSafeSendError(error)})`,
       );
       throw error;
     }
@@ -1272,10 +1622,9 @@ export class WahaService implements OnApplicationBootstrap {
 
       return response.data;
     } catch (error: any) {
-      const errorDetail = error.response?.data
-        ? JSON.stringify(error.response.data)
-        : error.message;
-      this.logger.error(`Failed to send native video: ${errorDetail}`);
+      this.logger.error(
+        `Failed to send native video (${this.formatSafeSendError(error)})`,
+      );
 
       if (this.isWebOrSocialUrl(videoUrl)) {
         const textMsg = caption ? `${caption}\n${videoUrl}` : videoUrl;
@@ -1638,31 +1987,49 @@ export class WahaService implements OnApplicationBootstrap {
       const response = await axios.post(
         `${this.baseUrl}/api/sessions/logout`,
         { name: sessionName },
-        { headers: this.getHeaders() },
+        { headers: this.getHeaders(), timeout: 10000 },
       );
+      // Pertahankan row WhatsappInstance (beserta relasi conversation/message & phone) saat disconnect rutin
+      if (this.prisma.whatsappInstance?.updateMany) {
+        try {
+          await Promise.resolve(
+            this.prisma.whatsappInstance.updateMany({
+              where: { instanceName: sessionName },
+              data: { status: 'STOPPED', qrCode: null },
+            }),
+          ).catch(() => null);
+        } catch {
+          // best-effort DB sync
+        }
+      }
       return this.sessionWithoutConfig(response.data);
-    } catch (error) {
+    } catch (error: any) {
       this.logger.error(
-        `Failed to logout session ${sessionName}`,
-        error.message,
+        `Failed to logout session ${sessionName}: ${error.message}`,
       );
       throw error;
     }
   }
 
-  // ponytail: hapus sesi dari WAHA agar tidak hidup lagi & membuat row orphan via webhook
+  // ponytail: hapus sesi dari WAHA; hanya abaikan 404 (memang sudah tidak ada di WAHA)
   async deleteSession(sessionName: string): Promise<any> {
     try {
       const response = await axios.delete(
-        `${this.baseUrl}/api/sessions/${sessionName}`,
+        `${this.baseUrl}/api/sessions/${encodeURIComponent(sessionName)}`,
         { headers: this.getHeaders(), timeout: 10000 },
       );
       return this.sessionWithoutConfig(response.data);
-    } catch (error) {
-      this.logger.warn(
+    } catch (error: any) {
+      if (error?.response?.status === 404) {
+        this.logger.warn(
+          `WAHA session ${sessionName} already absent (404), continuing.`,
+        );
+        return { deleted: true, notFoundInWaha: true };
+      }
+      this.logger.error(
         `Failed to delete WAHA session ${sessionName}: ${error.message}`,
       );
-      return null;
+      throw error;
     }
   }
 }

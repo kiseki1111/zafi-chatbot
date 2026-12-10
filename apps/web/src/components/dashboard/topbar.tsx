@@ -89,23 +89,53 @@ export function Topbar() {
 
   useEffect(() => {
     if (!user?.tenantId) return;
+    const role = (user.role || "").toLowerCase();
+    const canSeeAssistant =
+      role === "superadmin" || role === "manager" || role === "administrator";
+    let stopped = false;
+    let consecutiveErrors = 0;
+
     const checkInstances = async () => {
+      if (stopped) return;
+      if (typeof document !== "undefined" && document.hidden) return;
       try {
         const res = await fetch(`/api/v1/waha/instances/db?tenantId=${user.tenantId}`);
+        if (res.status === 401 || res.status === 403) {
+          stopped = true;
+          clearInterval(interval);
+          return;
+        }
         if (res.ok) {
+          consecutiveErrors = 0;
           const data = await res.json();
           const items = Array.isArray(data) ? data : data?.data || [];
-          const disconnected = items.filter((i: any) => i.status !== "WORKING");
+          const visibleItems = canSeeAssistant
+            ? items
+            : items.filter((i: any) => !String(i?.instanceName || "").startsWith("asisten-"));
+          const disconnected = visibleItems.filter((i: any) => i.status !== "WORKING");
           setOfflineInstances(disconnected);
+        } else {
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 5) {
+            stopped = true;
+            clearInterval(interval);
+          }
         }
-      } catch (err) {
-        // silent fail on network
+      } catch {
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) {
+          stopped = true;
+          clearInterval(interval);
+        }
       }
     };
     checkInstances();
     const interval = setInterval(checkInstances, 15000);
-    return () => clearInterval(interval);
-  }, [user?.tenantId]);
+    return () => {
+      stopped = true;
+      clearInterval(interval);
+    };
+  }, [user?.tenantId, user?.role]);
 
   if (!user) return null;
   const safeRole = (user.role || "operator").toLowerCase() as any;

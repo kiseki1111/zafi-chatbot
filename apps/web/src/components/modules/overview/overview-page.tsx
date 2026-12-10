@@ -79,11 +79,16 @@ export function OverviewPage() {
       const waRes = await fetch(`/api/v1/waha/instances${waQuery}`);
       if (waRes.ok) {
         const waData = await waRes.json();
-        const list = Array.isArray(waData) ? waData : (waData?.data ?? []);
+        const rawList = Array.isArray(waData) ? waData : (waData?.data ?? []);
+        const role = (user?.role || "").toLowerCase();
+        const canSeeAssistant = role === "superadmin" || role === "manager" || role === "administrator";
+        const list = canSeeAssistant
+          ? rawList
+          : rawList.filter((s: any) => !String(s?.instanceName || s?.name || "").startsWith("asisten-"));
         if (list.length > 0) {
           loadedSessions = list.map((s: any) => ({
-            id: s.name,
-            name: s.name,
+            id: s.name || s.instanceName,
+            name: s.name || s.instanceName,
             status: s.status?.toLowerCase() ?? "stopped",
           }));
         }
