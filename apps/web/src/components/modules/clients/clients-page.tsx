@@ -2460,6 +2460,7 @@ export function ClientsPage() {
                           <Users className="h-3.5 w-3.5" />
                           {manager ? `${manager.name} (${manager.email})` : "Belum ada manager"}
                         </span>
+                        {manager && <AccountSourceBadge authSource={manager.authSource} />}
                         <span>•</span>
                         <span className="font-semibold text-foreground">
                           {staffCount} Akun
