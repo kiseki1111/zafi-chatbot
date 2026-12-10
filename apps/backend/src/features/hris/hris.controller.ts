@@ -1,4 +1,4 @@
-import { BadGatewayException, BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Header, Optional, Param, Patch, Post, Query, Req, Sse, UseGuards } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Header, InternalServerErrorException, Optional, Param, Patch, Post, Query, Req, Sse, UseGuards } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { EMPTY, Observable } from 'rxjs';
 import { PrismaService } from '../../core/prisma/prisma.service';
@@ -258,11 +258,37 @@ export class HrisController {
         'Pengiriman diblokir oleh WAHA_DEV_TEST_PHONE (mode simulasi dev, pesan tidak dikirim ke WhatsApp).',
       );
     }
-    const saved = this.hrisAssistant
-      ? await this.hrisAssistant.recordAdminMessage(tenantId, cleanPhone, text)
-      : { id: `admin-${Date.now()}`, phone: cleanPhone, content: text };
+    if (!this.hrisAssistant) {
+      return {
+        sent: true,
+        sentViaWaha: true,
+        statusPersisted: false,
+        phone: cleanPhone,
+        content: text,
+      };
+    }
 
-    return { sent: true, ...saved };
+    const saved = await this.hrisAssistant.recordAdminMessage(
+      tenantId,
+      cleanPhone,
+      text,
+    );
+    if (!saved.statusPersisted) {
+      throw new InternalServerErrorException({
+        message:
+          'Pesan sudah terkirim ke WhatsApp, tetapi gagal menyimpan riwayat ke database. Jangan kirim ulang sebelum memeriksa WhatsApp/riwayat.',
+        sentViaWaha: true,
+        statusPersisted: false,
+        phone: saved.phone,
+      });
+    }
+
+    return {
+      sent: true,
+      sentViaWaha: true,
+      statusPersisted: true,
+      ...saved,
+    };
   }
 
   // --- Whitelist Nomor WA Asisten HR & Finance (per-tenant) ---

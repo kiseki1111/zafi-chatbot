@@ -2376,7 +2376,9 @@ export class WahaController
                     `[WahaController] Balasan Asisten HRD terkirim session=${sessionName} sender=${sender} replyLen=${res.reply.length}`,
                   );
                   if (res.deferredBotPersist && supportsDeferredBot) {
-                    await (this.hrisAssistant as any).recordBotReply(
+                    const savedBot = await (
+                      this.hrisAssistant as any
+                    ).recordBotReply(
                       sessionTenantId,
                       sender,
                       res.reply,
@@ -2384,6 +2386,11 @@ export class WahaController
                       res.toolCalls,
                       res.deferredUserText,
                     );
+                    if (savedBot && savedBot.statusPersisted === false) {
+                      this.logger.error(
+                        `[WahaController] Balasan Asisten HRD terkirim ke WAHA (session=${sessionName} sender=${sender}) tetapi gagal disimpan ke DB (sentViaWaha=true statusPersisted=false).`,
+                      );
+                    }
                   }
                   return true;
                 } catch (err: any) {

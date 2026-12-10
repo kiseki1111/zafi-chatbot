@@ -257,14 +257,21 @@ function normalizeMessageStatus(rawStatus?: string | null): MessageStatus {
   return "pending";
 }
 
+const CONFIRMED_OUTGOING_STATUSES = new Set([
+  "SENT",
+  "DELIVERED",
+  "READ",
+  "PLAYED",
+]);
+
 function isVisibleChatMessage(raw: {
   senderType?: string | null;
   status?: string | null;
 }): boolean {
-  const sender = String(raw?.senderType || "").toLowerCase();
+  const sender = String(raw?.senderType || "").trim().toLowerCase();
   if (sender === "customer") return true;
   const st = String(raw?.status || "").trim().toUpperCase();
-  return !["PENDING", "PENDING_RETRY", "ERROR", "FAILED", "SIMULATED"].includes(st);
+  return CONFIRMED_OUTGOING_STATUSES.has(st);
 }
 
 function StatusTicks({ status }: { status: MessageStatus }) {
@@ -1119,6 +1126,8 @@ export function ChatbotPage() {
   const [contacts, setContacts] = useState<Contact[]>([]);
   const activeId = activeContactId;
   const setActiveId = setActiveContactId;
+  const activeIdRef = useRef<string | null>(activeId);
+  activeIdRef.current = activeId;
 
   // Messages & Pagination
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -1138,7 +1147,8 @@ export function ChatbotPage() {
 
   // Takeover & outgoing send state
   const [takingOver, setTakingOver] = useState(false);
-  const [isSending, setIsSending] = useState(false);
+  const [sendingConvId, setSendingConvId] = useState<string | null>(null);
+  const isSending = Boolean(activeId && sendingConvId === activeId);
   const [sendError, setSendError] = useState<string | null>(null);
   const [imagePreview, setImagePreview] = useState<{ base64: string; mimeType: string; name: string } | null>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -1249,6 +1259,9 @@ export function ChatbotPage() {
         const cleanName = isIdentified
           ? trimmed
           : (cleanPhone ? `+${cleanPhone}` : "Pelanggan");
+        const latestVisibleMsg = Array.isArray(c.messages)
+          ? c.messages.find((m: any) => isVisibleChatMessage(m))
+          : null;
         return {
           id: c.id,
           name: cleanName,
@@ -1261,7 +1274,7 @@ export function ChatbotPage() {
           assignedToName: c.assignedTo?.name,
           mode: c.mode || 'bot',
           unread: c.unreadCount,
-          lastMessage: c.messages?.[0]?.content,
+          lastMessage: latestVisibleMsg?.content,
           lastMessageAt: formatContactLastMessageAt(c.lastMessageAt),
         };
       });
@@ -1293,20 +1306,22 @@ export function ChatbotPage() {
 
   // Fetch Messages for active chat
   const fetchMessages = async (reset = false) => {
-    if (!activeId) return;
+    const requestedId = activeId;
+    if (!requestedId) return;
     const currentSkip = reset ? 0 : skip;
     if (reset) setLoadingMore(true);
     
     try {
-      const res = await fetch(`/api/v1/chats/${activeId}/messages?skip=${currentSkip}&take=20`);
+      const res = await fetch(`/api/v1/chats/${requestedId}/messages?skip=${currentSkip}&take=20`);
       const data = await res.json();
+      if (activeIdRef.current !== requestedId) return;
       let msgsData = data;
       if (data && data.data && Array.isArray(data.data)) {
         msgsData = data.data;
       }
       if (!Array.isArray(msgsData) || (reset && msgsData.length === 0)) {
         if (isDemoAccount) {
-          setMessages(MOCK_CHAT_MESSAGES[activeId] || DEFAULT_MOCK_MESSAGES);
+          setMessages(MOCK_CHAT_MESSAGES[requestedId] || DEFAULT_MOCK_MESSAGES);
         } else {
           setMessages([]);
         }
@@ -1350,14 +1365,15 @@ export function ChatbotPage() {
       }
     } catch (e) {
       console.error(e);
+      if (activeIdRef.current !== requestedId) return;
       if (isDemoAccount) {
-        setMessages(MOCK_CHAT_MESSAGES[activeId] || DEFAULT_MOCK_MESSAGES);
+        setMessages(MOCK_CHAT_MESSAGES[requestedId] || DEFAULT_MOCK_MESSAGES);
       } else if (reset) {
         setMessages([]);
       }
       setHasMore(false);
     } finally {
-      if (reset) setLoadingMore(false);
+      if (reset && activeIdRef.current === requestedId) setLoadingMore(false);
     }
   };
 
@@ -1399,12 +1415,15 @@ export function ChatbotPage() {
 
   // Polling for real-time updates (every 5 seconds)
   useEffect(() => {
+    let isEffectActive = true;
+    const requestedId = activeId;
     const fetchLatest = () => {
       fetchConversations();
-      if (activeId) {
-         fetch(`/api/v1/chats/${activeId}/messages?skip=0&take=20`)
+      if (requestedId) {
+         fetch(`/api/v1/chats/${requestedId}/messages?skip=0&take=20`)
           .then(r => r.json())
           .then(data => {
+            if (!isEffectActive || activeIdRef.current !== requestedId) return;
             let msgsData = data;
             if (data && data.data && Array.isArray(data.data)) {
               msgsData = data.data;
@@ -1492,6 +1511,7 @@ export function ChatbotPage() {
     window.addEventListener("focus", onFocus);
 
     return () => {
+      isEffectActive = false;
       clearInterval(interval);
       window.removeEventListener("focus", onFocus);
       if (eventSource) eventSource.close();
@@ -1660,6 +1680,7 @@ export function ChatbotPage() {
   }
 
   async function submitOutgoingRequest(
+    targetConversationId: string,
     url: string,
     payloadBody: Record<string, any>,
     submitted: {
@@ -1671,8 +1692,10 @@ export function ChatbotPage() {
     onCommitted: () => void,
     fallbackErrorMessage: string,
   ) {
-    setIsSending(true);
-    setSendError(null);
+    setSendingConvId(targetConversationId);
+    if (activeIdRef.current === targetConversationId) {
+      setSendError(null);
+    }
     try {
       const res = await fetch(url, {
         method: "POST",
@@ -1687,9 +1710,22 @@ export function ChatbotPage() {
         confirmed?.status || data?.status || "",
       ).toUpperCase();
       const isDevGuarded = Boolean(data?.devGuarded || confirmed?.devGuarded);
-      const isConfirmedStatus = ["SENT", "DELIVERED", "READ", "PLAYED"].includes(
-        rawStatus,
-      );
+      const isConfirmedStatus = CONFIRMED_OUTGOING_STATUSES.has(rawStatus);
+      const isSentViaWahaUnpersisted =
+        data?.sentViaWaha === true && data?.statusPersisted === false;
+      const isSameActiveConv = activeIdRef.current === targetConversationId;
+
+      if (isSentViaWahaUnpersisted) {
+        const warnMsg =
+          (typeof data?.message === "string" && data.message) ||
+          "Pesan sudah terkirim ke WhatsApp, tetapi gagal menyimpan status ke database. Jangan kirim ulang agar tidak duplikat.";
+        if (isSameActiveConv) {
+          onCommitted();
+          setSendError(warnMsg);
+        }
+        toast.warning(warnMsg);
+        return;
+      }
 
       if (
         !res.ok ||
@@ -1700,8 +1736,14 @@ export function ChatbotPage() {
         const errMsg =
           (typeof data?.message === "string" && data.message) ||
           fallbackErrorMessage;
-        setSendError(errMsg);
+        if (isSameActiveConv) {
+          setSendError(errMsg);
+        }
         toast.error(errMsg);
+        return;
+      }
+
+      if (!isSameActiveConv) {
         return;
       }
 
@@ -1712,7 +1754,7 @@ export function ChatbotPage() {
       const confirmedStatus = normalizeMessageStatus(rawStatus);
       const sentBubble: ChatMessage = {
         id: confirmedId,
-        contactId: activeId!,
+        contactId: targetConversationId,
         direction: "out",
         text: confirmed?.content ?? submitted.text,
         status: confirmedStatus,
@@ -1725,6 +1767,7 @@ export function ChatbotPage() {
       };
 
       setMessages((prev) => {
+        if (activeIdRef.current !== targetConversationId) return prev;
         const existingIdx = prev.findIndex((m) => m.id === sentBubble.id);
         if (existingIdx !== -1) {
           const next = [...prev];
@@ -1734,24 +1777,38 @@ export function ChatbotPage() {
         return [...prev, sentBubble];
       });
     } catch {
-      setSendError(fallbackErrorMessage);
+      if (activeIdRef.current === targetConversationId) {
+        setSendError(fallbackErrorMessage);
+      }
       toast.error(fallbackErrorMessage);
     } finally {
-      setIsSending(false);
+      setSendingConvId((prev) =>
+        prev === targetConversationId ? null : prev,
+      );
     }
   }
 
   // Send a message (text and/or image)
   async function sendMessage(text: string) {
     const trimmed = text.trim();
-    if ((!trimmed && !imagePreview) || !activeId || !sessionId || !activeContact || isSending) return;
+    const targetConversationId = activeId;
+    if (
+      (!trimmed && !imagePreview) ||
+      !targetConversationId ||
+      !sessionId ||
+      !activeContact ||
+      sendingConvId === targetConversationId
+    ) {
+      return;
+    }
 
     const isHuman = activeContact.mode === "human";
 
     if (imagePreview) {
       const currentPreview = imagePreview;
       await submitOutgoingRequest(
-        `/api/v1/chats/${activeId}/send-image`,
+        targetConversationId,
+        `/api/v1/chats/${targetConversationId}/send-image`,
         {
           base64: currentPreview.base64,
           mimeType: currentPreview.mimeType,
@@ -1773,13 +1830,14 @@ export function ChatbotPage() {
     }
 
     const url = isHuman
-      ? `/api/v1/chats/${activeId}/send`
+      ? `/api/v1/chats/${targetConversationId}/send`
       : `/api/v1/waha/instances/${sessionId}/send`;
     const payloadBody = isHuman
       ? { text: trimmed }
       : { chatId: activeContact.phone, text: trimmed };
 
     await submitOutgoingRequest(
+      targetConversationId,
       url,
       payloadBody,
       {

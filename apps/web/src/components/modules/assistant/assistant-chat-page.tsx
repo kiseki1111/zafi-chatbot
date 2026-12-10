@@ -578,7 +578,6 @@ export function AssistantChatPage() {
       ? messagesByPhone[targetPhone]
       : [welcomeMessageFor(activeContact)];
 
-    if (!customText) setInput("");
     setIsTyping(true);
 
     try {
@@ -591,12 +590,33 @@ export function AssistantChatPage() {
       const json = await res.json().catch(() => ({}));
       const data = json?.data ?? json;
 
-      if (!res.ok || data?.sent === false || data?.devGuarded) {
+      if (data?.sentViaWaha === true && data?.statusPersisted === false) {
+        if (!customText && activePhoneRef.current === targetPhone) {
+          setInput("");
+        }
+        toast.warning(
+          data?.message ||
+            "Pesan sudah terkirim ke WhatsApp, tetapi gagal menyimpan riwayat ke database. Jangan kirim ulang agar tidak duplikat.",
+        );
+        return;
+      }
+
+      if (
+        !res.ok ||
+        data?.sent === false ||
+        data?.devGuarded ||
+        data?.statusPersisted === false ||
+        !data?.id
+      ) {
         throw new Error(data?.message || "Gagal mengirim pesan ke WhatsApp");
       }
 
+      if (!customText && activePhoneRef.current === targetPhone) {
+        setInput("");
+      }
+
       const sentMsg: ChatMessage = {
-        id: data?.id || "admin-" + Date.now(),
+        id: data.id,
         sender: "admin",
         text: data?.content || q,
         messageType: "text",
@@ -610,9 +630,6 @@ export function AssistantChatPage() {
         return { ...prev, [targetPhone]: [...list, sentMsg] };
       });
     } catch (err: any) {
-      if (!customText) {
-        setInput((prev) => (prev ? prev : q));
-      }
       toast.error(err?.message || "Gagal mengirim pesan ke WhatsApp");
     } finally {
       setIsTyping(false);

@@ -11,6 +11,8 @@ import { PrismaService } from '../../core/prisma/prisma.service';
 import { WahaService } from '../waha/waha.service';
 import { ChatStreamService } from './chat-stream.service';
 
+const CONFIRMED_OUTGOING_STATUSES = ['SENT', 'DELIVERED', 'READ', 'PLAYED'];
+
 @Injectable()
 export class ChatsService {
   private readonly logger = new Logger(ChatsService.name);
@@ -20,6 +22,18 @@ export class ChatsService {
     private readonly wahaService: WahaService,
     private readonly chatStreamService: ChatStreamService,
   ) {}
+
+  private isVisibleChatMessage(m: {
+    senderType?: string | null;
+    status?: string | null;
+  }): boolean {
+    if (String(m?.senderType || '').trim().toLowerCase() === 'customer') {
+      return true;
+    }
+    return CONFIRMED_OUTGOING_STATUSES.includes(
+      String(m?.status || '').trim().toUpperCase(),
+    );
+  }
 
   // ponytail: samakan dengan webhook — hindari row ganda saat message.any ikut menyimpan
   private async confirmSentMessage(message: any, sendRes: any): Promise<any> {
@@ -214,10 +228,10 @@ export class ChatsService {
         contact: true,
         messages: {
           where: {
-            NOT: {
-              senderType: { not: 'customer' },
-              status: { in: ['PENDING', 'PENDING_RETRY', 'ERROR'] },
-            },
+            OR: [
+              { senderType: 'customer' },
+              { status: { in: CONFIRMED_OUTGOING_STATUSES } },
+            ],
           },
           orderBy: { createdAt: 'desc' },
           take: 10,
@@ -226,8 +240,11 @@ export class ChatsService {
     });
 
     const mapped = conversations.map((c) => {
+      const visibleConvMessages = (c.messages || []).filter((m: any) =>
+        this.isVisibleChatMessage(m),
+      );
       let realPhone = c.contact?.phone || '';
-      for (const msg of c.messages || []) {
+      for (const msg of visibleConvMessages) {
         const meta = msg.metadata as any;
         const alt =
           meta?._data?.key?.remoteJidAlt ||
@@ -309,6 +326,7 @@ export class ChatsService {
 
       return {
         ...c,
+        messages: visibleConvMessages,
         contactName: displayName,
         contactNumber: cleanPhone,
         contactMetadata: contactMeta,
@@ -350,10 +368,10 @@ export class ChatsService {
     const messages = await this.prisma.message.findMany({
       where: {
         conversationId,
-        NOT: {
-          senderType: { not: 'customer' },
-          status: { in: ['PENDING', 'PENDING_RETRY', 'ERROR'] },
-        },
+        OR: [
+          { senderType: 'customer' },
+          { status: { in: CONFIRMED_OUTGOING_STATUSES } },
+        ],
       },
       orderBy: { createdAt: 'desc' },
       skip,
@@ -365,12 +383,8 @@ export class ChatsService {
       },
     });
 
-    const visibleMessages = messages.filter(
-      (m: any) =>
-        m.senderType === 'customer' ||
-        !['PENDING', 'PENDING_RETRY', 'ERROR'].includes(
-          String(m.status || '').toUpperCase(),
-        ),
+    const visibleMessages = messages.filter((m: any) =>
+      this.isVisibleChatMessage(m),
     );
 
     return visibleMessages.reverse(); // Return oldest first for chat UI

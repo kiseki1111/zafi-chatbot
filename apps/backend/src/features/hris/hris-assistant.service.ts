@@ -146,33 +146,38 @@ export class HrisAssistantService {
     source: string,
     toolCalls?: HrisAssistantToolCall[],
     media?: { messageType?: string; mediaUrl?: string | null },
-  ): Promise<string> {
+  ): Promise<{ id?: string; createdAt?: string; statusPersisted: boolean }> {
     const canonical = this.canonicalPhone(phone) || phone;
     const messageType = media?.messageType || 'text';
     const mediaUrl = media?.mediaUrl ?? null;
-    let id = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    let createdAt = new Date().toISOString();
 
-    if (this.prisma?.hrisAssistantMessage) {
-      try {
-        const saved = await this.prisma.hrisAssistantMessage.create({
-          data: {
-            tenantId,
-            phone: canonical,
-            sender,
-            content,
-            messageType,
-            mediaUrl,
-            source,
-            ...(toolCalls && toolCalls.length > 0 ? { toolCalls: toolCalls as any } : {}),
-          },
-        });
-        id = saved.id;
-        createdAt = saved.createdAt.toISOString();
-      } catch (err: any) {
-        this.logger.warn(`[HrisAssistant] Gagal simpan pesan ke DB: ${err?.message || err}`);
-      }
+    if (!this.prisma?.hrisAssistantMessage) {
+      return { statusPersisted: false };
     }
+
+    let saved: any;
+    try {
+      saved = await this.prisma.hrisAssistantMessage.create({
+        data: {
+          tenantId,
+          phone: canonical,
+          sender,
+          content,
+          messageType,
+          mediaUrl,
+          source,
+          ...(toolCalls && toolCalls.length > 0 ? { toolCalls: toolCalls as any } : {}),
+        },
+      });
+    } catch (err: any) {
+      this.logger.error(
+        `[HrisAssistant] Gagal simpan pesan ke DB (tenant=${tenantId} phone=${canonical} sender=${sender}): ${err?.message || err}`,
+      );
+      return { statusPersisted: false };
+    }
+
+    const id = saved.id;
+    const createdAt = saved.createdAt.toISOString();
 
     this.events$.next({
       type: 'message',
@@ -193,13 +198,24 @@ export class HrisAssistantService {
       },
     });
 
-    return id;
+    return { id, createdAt, statusPersisted: true };
   }
 
   /** Catat pesan manual yang dikirim Admin dari dashboard ke WhatsApp karyawan. */
   async recordAdminMessage(tenantId: string, phone: string, text: string) {
-    const id = await this.persistAndEmit(tenantId, phone, 'admin', text, 'dashboard');
-    return { id, phone: this.canonicalPhone(phone) || phone, content: text };
+    const res = await this.persistAndEmit(
+      tenantId,
+      phone,
+      'admin',
+      text,
+      'dashboard',
+    );
+    return {
+      ...(res.id ? { id: res.id } : {}),
+      phone: this.canonicalPhone(phone) || phone,
+      content: text,
+      statusPersisted: res.statusPersisted,
+    };
   }
 
   /** Catat dan pancarkan balasan otomatis bot Asisten setelah pengiriman WAHA berhasil. */
@@ -211,7 +227,22 @@ export class HrisAssistantService {
     toolCalls?: HrisAssistantToolCall[],
     userText?: string,
   ) {
-    const id = await this.persistAndEmit(
+    const canonical = this.canonicalPhone(phone) || phone;
+    const memKey = `${tenantId}:${canonical}`;
+    const history = this.getHistory(memKey);
+    const lastMsg = history[history.length - 1];
+    const needsUserTurn =
+      Boolean(userText) &&
+      !(lastMsg?.role === 'user' && lastMsg?.content === userText);
+    this.saveHistory(memKey, [
+      ...history,
+      ...(needsUserTurn && userText
+        ? [{ role: 'user' as const, content: userText }]
+        : []),
+      { role: 'assistant', content: reply },
+    ]);
+
+    const res = await this.persistAndEmit(
       tenantId,
       phone,
       'bot',
@@ -219,17 +250,12 @@ export class HrisAssistantService {
       source,
       toolCalls,
     );
-    if (userText) {
-      const canonical = this.canonicalPhone(phone) || phone;
-      const memKey = `${tenantId}:${canonical}`;
-      const history = this.getHistory(memKey);
-      this.saveHistory(memKey, [
-        ...history,
-        { role: 'user', content: userText },
-        { role: 'assistant', content: reply },
-      ]);
-    }
-    return { id, phone: this.canonicalPhone(phone) || phone, content: reply };
+    return {
+      ...(res.id ? { id: res.id } : {}),
+      phone: canonical,
+      content: reply,
+      statusPersisted: res.statusPersisted,
+    };
   }
 
   /** Pancarkan status mengetik (typing) ke stream SSE dashboard. */
@@ -309,7 +335,7 @@ export class HrisAssistantService {
       }
     }
 
-    const id = await this.persistAndEmit(
+    const persisted = await this.persistAndEmit(
       tenantId,
       phone,
       'user',
@@ -318,7 +344,7 @@ export class HrisAssistantService {
       undefined,
       media,
     );
-    return { allowed: true, id };
+    return { allowed: true, ...(persisted.id ? { id: persisted.id } : {}) };
   }
 
   /** Normalisasi chatId WhatsApp menjadi nomor telepon bersih. */
@@ -510,7 +536,7 @@ export class HrisAssistantService {
       };
     }
 
-    const userMessageId = options?.skipUserPersist
+    const userPersist = options?.skipUserPersist
       ? undefined
       : await this.persistAndEmit(
           tenantId,
@@ -521,10 +547,11 @@ export class HrisAssistantService {
           undefined,
           media,
         );
+    const userMessageId = userPersist?.id;
 
     if (!this.openai) {
       const reply = 'Maaf, layanan AI Asisten HRD sedang belum dikonfigurasi.';
-      const botMessageId = options?.skipBotPersist
+      const botPersist = options?.skipBotPersist
         ? undefined
         : await this.persistAndEmit(tenantId, phone, 'bot', reply, source);
       return {
@@ -532,7 +559,7 @@ export class HrisAssistantService {
         reply,
         employee,
         userMessageId,
-        botMessageId,
+        botMessageId: botPersist?.id,
         ...(options?.skipBotPersist ? { deferredBotPersist: true } : {}),
       };
     }
@@ -562,7 +589,7 @@ export class HrisAssistantService {
           `[HrisAssistant] Kuota harian tercapai tenant=${tenantId} used=${usedToday}/${dailyQuota}`,
         );
         const quotaReply = `Kuota harian Asisten HRD (${dailyQuota} balasan/hari) sudah habis. Silakan lanjutkan besok.`;
-        const botMessageId = options?.skipBotPersist
+        const botPersist = options?.skipBotPersist
           ? undefined
           : await this.persistAndEmit(tenantId, phone, 'bot', quotaReply, source);
         return {
@@ -570,7 +597,7 @@ export class HrisAssistantService {
           reply: quotaReply,
           employee,
           userMessageId,
-          botMessageId,
+          botMessageId: botPersist?.id,
           ...(options?.skipBotPersist ? { deferredBotPersist: true } : {}),
         };
       }
@@ -643,7 +670,7 @@ export class HrisAssistantService {
     } catch (err: any) {
       this.logger.error(`[HrisAssistant] Error AI/tool loop tenant=${tenantId}: ${err?.message || err}`);
       const errReply = 'Maaf, terjadi gangguan saat memproses permintaan Anda. Silakan coba lagi sebentar.';
-      const botMessageId = options?.skipBotPersist
+      const botPersist = options?.skipBotPersist
         ? undefined
         : await this.persistAndEmit(
             tenantId,
@@ -660,7 +687,7 @@ export class HrisAssistantService {
         toolCalls,
         employee,
         userMessageId,
-        botMessageId,
+        botMessageId: botPersist?.id,
         ...(options?.skipBotPersist ? { deferredBotPersist: true } : {}),
       };
     }
@@ -669,7 +696,14 @@ export class HrisAssistantService {
       finalReply = 'Maaf, saya belum bisa menemukan jawaban dari data HRIS saat ini.';
     }
 
-    if (!options?.skipBotPersist) {
+    if (options?.skipBotPersist) {
+      // Simpan giliran user segera agar konteks tetap terjaga walau kirim balasan WAHA gagal;
+      // giliran assistant baru dikomit di recordBotReply setelah kirim WAHA sukses.
+      this.saveHistory(memKey, [
+        ...history,
+        { role: 'user', content: text },
+      ]);
+    } else {
       this.saveHistory(memKey, [
         ...history,
         { role: 'user', content: text },
@@ -677,7 +711,7 @@ export class HrisAssistantService {
       ]);
     }
 
-    const botMessageId = options?.skipBotPersist
+    const botPersist = options?.skipBotPersist
       ? undefined
       : await this.persistAndEmit(
           tenantId,
@@ -699,7 +733,7 @@ export class HrisAssistantService {
       toolCalls,
       employee,
       userMessageId,
-      botMessageId,
+      botMessageId: botPersist?.id,
       ...(options?.skipBotPersist
         ? { deferredBotPersist: true, deferredUserText: text }
         : {}),
