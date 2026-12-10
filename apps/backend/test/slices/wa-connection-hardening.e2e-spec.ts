@@ -154,10 +154,13 @@ describe('WA Connection Hardening E2E (History, Disconnect/Delete, Webhook Auth,
         if (where?.tenantId !== undefined && inst.tenantId !== where.tenantId) {
           continue;
         }
+        if (where?.phone !== undefined && inst.phone !== where.phone) {
+          continue;
+        }
         if (where?.instanceName?.notIn && where.instanceName.notIn.includes(inst.instanceName)) {
           continue;
         }
-        if (where?.status && inst.status !== where.status) continue;
+        if (typeof where?.status === 'string' && inst.status !== where.status) continue;
         state.instances.set(k, { ...inst, ...data, updatedAt: new Date() });
         count++;
       }

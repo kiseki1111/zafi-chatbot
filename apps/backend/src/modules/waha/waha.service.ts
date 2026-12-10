@@ -479,25 +479,30 @@ export class WahaService implements OnApplicationBootstrap {
         const targetInstance = await tx.whatsappInstance
           .findUnique({ where: { instanceName: targetInstanceName } })
           .catch(() => null);
-        // Isolasi ketat: jangan pernah menggabungkan sesi tanpa tenantId
-        if (!targetInstance || !targetInstance.tenantId) {
+        // Isolasi ketat: jangan pernah menggabungkan sesi tanpa tenantId atau nomor target berbeda
+        if (
+          !targetInstance ||
+          !targetInstance.tenantId ||
+          this.normalizePhoneDigits(targetInstance.phone) !== normalizedPhone
+        ) {
           return { reconciled: 0, sourceInstances: [], tenantId: null as string | null };
         }
         const expectedTenantId: string = targetInstance.tenantId;
 
-        // Pada PostgreSQL, UPDATE bersyarat tenant_id mengakuisisi row lock sampai transaksi commit
-        // dan memicu rollback/serialization conflict bila tenantId target baru saja ditransfer.
+        // Pada PostgreSQL, UPDATE bersyarat tenant_id + phone mengakuisisi row lock sampai transaksi commit
+        // dan memicu rollback/serialization conflict bila tenantId atau phone target baru saja berubah.
         if (tx.whatsappInstance?.updateMany) {
           const lockedTarget = await tx.whatsappInstance.updateMany({
             where: {
               instanceName: targetInstance.instanceName,
               tenantId: expectedTenantId,
+              phone: targetInstance.phone,
             },
             data: { updatedAt: new Date() },
           });
           if (lockedTarget?.count !== 1) {
             throw new Error(
-              `Abort reconcile: target tenantId changed for ${targetInstance.instanceName}`,
+              `Abort reconcile: target tenantId or phone changed for ${targetInstance.instanceName}`,
             );
           }
         }
@@ -527,29 +532,50 @@ export class WahaService implements OnApplicationBootstrap {
         const sourceInstances: string[] = [];
 
         for (const source of matchingSources) {
-          // Kunci & revalidasi setiap sumber masih berada pada tenantId yang sama
+          // Kunci & revalidasi setiap sumber masih berada pada tenantId, phone, dan status yang diseleksi
           if (tx.whatsappInstance?.updateMany) {
             const lockedSource = await tx.whatsappInstance.updateMany({
               where: {
                 instanceName: source.instanceName,
                 tenantId: expectedTenantId,
+                phone: source.phone,
+                status: source.status,
               },
               data: { updatedAt: new Date() },
             });
             if (lockedSource?.count !== 1) {
               throw new Error(
-                `Abort reconcile: source tenantId changed for ${source.instanceName}`,
+                `Abort reconcile: source state changed for ${source.instanceName}`,
               );
             }
           }
 
-          // Revalidasi target tepat sebelum memindahkan percakapan
+          // Revalidasi target & sumber tepat sebelum memindahkan percakapan
           const verifiedTarget = await tx.whatsappInstance
             .findUnique({ where: { instanceName: targetInstance.instanceName } })
             .catch(() => null);
-          if (!verifiedTarget || verifiedTarget.tenantId !== expectedTenantId) {
+          if (
+            !verifiedTarget ||
+            verifiedTarget.tenantId !== expectedTenantId ||
+            this.normalizePhoneDigits(verifiedTarget.phone) !== normalizedPhone
+          ) {
             throw new Error(
-              `Abort reconcile: target tenantId changed before move for ${targetInstance.instanceName}`,
+              `Abort reconcile: target state changed before move for ${targetInstance.instanceName}`,
+            );
+          }
+
+          const verifiedSource = await tx.whatsappInstance
+            .findUnique({ where: { instanceName: source.instanceName } })
+            .catch(() => null);
+          if (
+            !verifiedSource ||
+            verifiedSource.tenantId !== expectedTenantId ||
+            verifiedSource.status === 'WORKING' ||
+            verifiedSource.status !== source.status ||
+            this.normalizePhoneDigits(verifiedSource.phone) !== normalizedPhone
+          ) {
+            throw new Error(
+              `Abort reconcile: source state changed before move for ${source.instanceName}`,
             );
           }
 

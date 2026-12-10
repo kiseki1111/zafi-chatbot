@@ -502,20 +502,26 @@ describe('WahaService - Unit Tests (Features 1, 2, 6)', () => {
     });
 
     it('reconcileSameTenantHistory memindahkan percakapan ke sesi baru di tenant sama dan mengisolasi tenant lain', async () => {
-      mockPrismaService.whatsappInstance.findUnique.mockResolvedValue({
+      const targetRow = {
         instanceName: 'cs-baru',
         tenantId: 'tenant-A',
         phone: '628111000999',
         status: 'WORKING',
+      };
+      const sourceRow = {
+        instanceName: 'cs-lama',
+        tenantId: 'tenant-A',
+        phone: '628111000999',
+        status: 'STOPPED',
+      };
+      mockPrismaService.whatsappInstance.findUnique.mockImplementation(async ({ where }: any) => {
+        if (where?.instanceName === 'cs-baru') return targetRow;
+        if (where?.instanceName === 'cs-lama') return sourceRow;
+        return null;
       });
       mockPrismaService.whatsappInstance.updateMany.mockResolvedValue({ count: 1 });
       mockPrismaService.whatsappInstance.findMany.mockResolvedValueOnce([
-        {
-          instanceName: 'cs-lama',
-          tenantId: 'tenant-A',
-          phone: '628111000999',
-          status: 'STOPPED',
-        },
+        sourceRow,
         {
           instanceName: 'asisten-tenanta',
           tenantId: 'tenant-A',
@@ -552,22 +558,26 @@ describe('WahaService - Unit Tests (Features 1, 2, 6)', () => {
       const convStore = new Map<string, any>([
         ['conv-only-1', { id: 'conv-only-1', instanceName: 'cs-lama', contactId: 'c-1', lastMessageAt: new Date() }],
       ]);
-
-      mockPrismaService.whatsappInstance.findUnique.mockResolvedValue({
+      const targetRow = {
         instanceName: 'cs-baru',
         tenantId: 'tenant-A',
         phone: '628111000999',
         status: 'WORKING',
+      };
+      const sourceRow = {
+        instanceName: 'cs-lama',
+        tenantId: 'tenant-A',
+        phone: '628111000999',
+        status: 'STOPPED',
+      };
+
+      mockPrismaService.whatsappInstance.findUnique.mockImplementation(async ({ where }: any) => {
+        if (where?.instanceName === 'cs-baru') return targetRow;
+        if (where?.instanceName === 'cs-lama') return sourceRow;
+        return null;
       });
       mockPrismaService.whatsappInstance.updateMany.mockResolvedValue({ count: 1 });
-      mockPrismaService.whatsappInstance.findMany.mockResolvedValue([
-        {
-          instanceName: 'cs-lama',
-          tenantId: 'tenant-A',
-          phone: '628111000999',
-          status: 'STOPPED',
-        },
-      ]);
+      mockPrismaService.whatsappInstance.findMany.mockResolvedValue([sourceRow]);
 
       // Simulasikan pembacaan stale pada panggilan ke-2: findMany masih mengembalikan conv-only-1
       // padahal findUnique untuk targetInstance sudah menemukan row yang sama (existingTarget.id === conv.id).
@@ -620,7 +630,7 @@ describe('WahaService - Unit Tests (Features 1, 2, 6)', () => {
 
       await expect(
         service.reconcileSameTenantHistory('cs-transfer', '628111000999@c.us'),
-      ).rejects.toThrow('Abort reconcile: target tenantId changed');
+      ).rejects.toThrow('Abort reconcile: target tenantId or phone changed');
       expect(mockPrismaService.conversation.update).not.toHaveBeenCalled();
       expect(mockPrismaService.conversation.delete).not.toHaveBeenCalled();
 
@@ -650,9 +660,102 @@ describe('WahaService - Unit Tests (Features 1, 2, 6)', () => {
 
       await expect(
         service.reconcileSameTenantHistory('cs-transfer', '628111000999@c.us'),
-      ).rejects.toThrow('Abort reconcile: target tenantId changed before move');
+      ).rejects.toThrow('Abort reconcile: target state changed before move');
       expect(mockPrismaService.conversation.update).not.toHaveBeenCalled();
       expect(mockPrismaService.conversation.delete).not.toHaveBeenCalled();
+    });
+
+    it('reconcileSameTenantHistory menolak/abort bila phone target berbeda atau phone/status source berubah sebelum lock', async () => {
+      // 1. Target memiliki phone berbeda dari rawPhone pemanggil -> tidak melakukan rekonsiliasi
+      mockPrismaService.whatsappInstance.findUnique.mockResolvedValueOnce({
+        instanceName: 'cs-baru',
+        tenantId: 'tenant-A',
+        phone: '628999888777',
+        status: 'WORKING',
+      });
+      const mismatchRes = await service.reconcileSameTenantHistory('cs-baru', '628111000999@c.us');
+      expect(mismatchRes).toEqual({ reconciled: 0, sourceInstances: [] });
+      expect(mockPrismaService.whatsappInstance.updateMany).not.toHaveBeenCalled();
+      expect(mockPrismaService.conversation.update).not.toHaveBeenCalled();
+
+      // 2. Target phone berubah antara pembacaan dan row lock (conditional updateMany phone mengembalikan count=0)
+      mockPrismaService.whatsappInstance.findUnique.mockResolvedValueOnce({
+        instanceName: 'cs-baru',
+        tenantId: 'tenant-A',
+        phone: '628111000999',
+        status: 'WORKING',
+      });
+      mockPrismaService.whatsappInstance.updateMany.mockResolvedValueOnce({ count: 0 });
+      await expect(
+        service.reconcileSameTenantHistory('cs-baru', '628111000999@c.us'),
+      ).rejects.toThrow('Abort reconcile: target tenantId or phone changed');
+      expect(mockPrismaService.conversation.update).not.toHaveBeenCalled();
+
+      // 3. Source phone/status berubah antara pemilihan sumber dan row lock sumber (lockedSource.count=0)
+      mockPrismaService.whatsappInstance.findUnique.mockResolvedValueOnce({
+        instanceName: 'cs-baru',
+        tenantId: 'tenant-A',
+        phone: '628111000999',
+        status: 'WORKING',
+      });
+      mockPrismaService.whatsappInstance.updateMany
+        .mockResolvedValueOnce({ count: 1 }) // lockedTarget ok
+        .mockResolvedValueOnce({ count: 0 }); // lockedSource gagal karena phone/status berubah
+      mockPrismaService.whatsappInstance.findMany.mockResolvedValueOnce([
+        {
+          instanceName: 'cs-lama',
+          tenantId: 'tenant-A',
+          phone: '628111000999',
+          status: 'STOPPED',
+        },
+      ]);
+      await expect(
+        service.reconcileSameTenantHistory('cs-baru', '628111000999@c.us'),
+      ).rejects.toThrow('Abort reconcile: source state changed');
+      expect(mockPrismaService.whatsappInstance.updateMany).toHaveBeenLastCalledWith({
+        where: {
+          instanceName: 'cs-lama',
+          tenantId: 'tenant-A',
+          phone: '628111000999',
+          status: 'STOPPED',
+        },
+        data: { updatedAt: expect.any(Date) },
+      });
+      expect(mockPrismaService.conversation.update).not.toHaveBeenCalled();
+
+      // 4. Reread source mendeteksi phone berubah menjadi nomor lain sebelum pemindahan
+      mockPrismaService.whatsappInstance.findUnique
+        .mockResolvedValueOnce({
+          instanceName: 'cs-baru',
+          tenantId: 'tenant-A',
+          phone: '628111000999',
+          status: 'WORKING',
+        })
+        .mockResolvedValueOnce({
+          instanceName: 'cs-baru',
+          tenantId: 'tenant-A',
+          phone: '628111000999',
+          status: 'WORKING',
+        })
+        .mockResolvedValueOnce({
+          instanceName: 'cs-lama',
+          tenantId: 'tenant-A',
+          phone: '628777666555',
+          status: 'STOPPED',
+        });
+      mockPrismaService.whatsappInstance.updateMany.mockResolvedValue({ count: 1 });
+      mockPrismaService.whatsappInstance.findMany.mockResolvedValueOnce([
+        {
+          instanceName: 'cs-lama',
+          tenantId: 'tenant-A',
+          phone: '628111000999',
+          status: 'STOPPED',
+        },
+      ]);
+      await expect(
+        service.reconcileSameTenantHistory('cs-baru', '628111000999@c.us'),
+      ).rejects.toThrow('Abort reconcile: source state changed before move');
+      expect(mockPrismaService.conversation.update).not.toHaveBeenCalled();
     });
 
     it('sendMessage failure tidak menulis response.data.error, error.message, atau raw payload ke log', async () => {
