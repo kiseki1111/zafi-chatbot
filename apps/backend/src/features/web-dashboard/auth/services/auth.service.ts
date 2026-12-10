@@ -8,7 +8,7 @@ import {
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../../../core/prisma/prisma.service';
-import { AuthSource } from '@prisma/client';
+import { AuthSource, Tenant, User } from '@prisma/client';
 import { isTrialExpired } from '../../tenant/tenant.service';
 import { defaultEnabledMenus } from '../../tenant/tenant-menus';
 import { LoginDto } from '../dto/login.dto';
@@ -16,6 +16,8 @@ import { RegisterDto } from '../dto/register.dto';
 import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
 import axios from 'axios';
+
+type UserWithTenant = User & { tenant: Tenant | null };
 
 /** Bentuk respons POST /api/integration/v1/sso/verify di ZAF Console (source of truth). */
 interface ConsoleSsoVerifyResult {
@@ -37,9 +39,39 @@ export class AuthService {
     private readonly configService: ConfigService,
   ) {}
 
-  //Fungsi Login Utama: Console adalah source of truth untuk semua kredensial
+  //Fungsi Login Utama: LOCAL_BYPASS otoritatif lokal; lainnya diverifikasi Console sebagai source of truth
   async login(dto: LoginDto, ipAddress: string, userAgent: string) {
     const email = (dto.email || '').trim().toLowerCase();
+
+    let existingUser: UserWithTenant | null = null;
+    let userLookupError: unknown = null;
+    try {
+      existingUser = await this.prisma.user.findUnique({
+        where: { email },
+        include: { tenant: true },
+      });
+    } catch (err: any) {
+      // Gagal-aman: kalau skema DB belum tersinkron, jangan langsung 500 sebelum Console check
+      userLookupError = err;
+      this.logger.error(`[AuthService] Lookup user gagal: ${err?.message || err}`);
+    }
+
+    // LOCAL_BYPASS adalah pengecualian eksplisit yang otoritatif di DB chatbot:
+    // cek lokal sebelum verifyWithConsole tanpa memanggil Console atau upsert user.
+    if (
+      !userLookupError &&
+      existingUser &&
+      this.resolveAuthSource(existingUser) === AuthSource.LOCAL_BYPASS
+    ) {
+      return this.authenticateLocalBypass(
+        existingUser,
+        email,
+        dto.passwordPlain,
+        ipAddress,
+        userAgent,
+      );
+    }
+
     const consoleResult = await this.verifyWithConsole(
       email,
       dto.passwordPlain,
@@ -50,43 +82,34 @@ export class AuthService {
     const isEntitled = hasConsoleAccount && consoleResult?.entitled === true;
 
     if (!hasConsoleAccount) {
-      // Fallback akun pra-SSO: Console belum/tidak mengenali email ini, TAPI
-      // akun lokal lama (sebelum SSO dibangun) masih punya hash password sendiri -- cocokkan ke situ
-      // saja, tanpa membuat user baru atau mempercayai pihak luar apapun untuk identitas ini.
-      const fallbackSession = await this.tryLocalPasswordFallback(
-        email,
-        dto.passwordPlain,
-        consoleResult,
-        ipAddress,
-        userAgent,
-      );
+      const fallbackSession = userLookupError
+        ? null
+        : await this.tryLocalPasswordFallback(
+            existingUser,
+            dto.passwordPlain,
+            consoleResult,
+            ipAddress,
+            userAgent,
+          );
       if (fallbackSession) return fallbackSession;
 
       // Console: kredensial salah atau tidak terjangkau dan tidak cocok lokal
-      await this.prisma.auditLog.create({
-        data: {
-          action: 'AUTH_LOGIN_FAILED',
-          module: 'AUTHENTICATION',
-          endpoint: 'POST /auth/login',
-          ipAddress,
-          userAgent,
-          status: 'FAILED',
-          details: {
-            emailAttempt: email,
-            reason: 'Kredensial tidak valid di ZAF Console maupun database lokal',
-          },
-        },
-      });
+      await this.recordLoginFailure(
+        email,
+        ipAddress,
+        userAgent,
+        'Kredensial tidak valid di ZAF Console maupun database lokal',
+      );
       throw new UnauthorizedException('Alamat email atau password keliru.');
     }
 
-    // Anti-hijack: resolve user lokal SEBELUM membuat efek samping apapun (auto-provisioning tenant
+    if (userLookupError) {
+      throw userLookupError;
+    }
+
+    // Anti-hijack: existingUser sudah di-resolve SEBELUM membuat efek samping apapun (auto-provisioning tenant
     // baru + lapor ke Console) -- supaya percobaan yang akhirnya ditolak tidak sempat mengubah state
     // Console/chatbot sama sekali.
-    const existingUser = await this.prisma.user.findUnique({
-      where: { email },
-      include: { tenant: true },
-    });
 
     if (
       existingUser &&
@@ -218,45 +241,91 @@ export class AuthService {
     return user.password ? AuthSource.LEGACY_LOCAL : AuthSource.CONSOLE;
   }
 
+  private async recordLoginFailure(
+    emailAttempt: string,
+    ipAddress: string,
+    userAgent: string,
+    reason: string,
+  ) {
+    await this.prisma.auditLog.create({
+      data: {
+        action: 'AUTH_LOGIN_FAILED',
+        module: 'AUTHENTICATION',
+        endpoint: 'POST /auth/login',
+        ipAddress,
+        userAgent,
+        status: 'FAILED',
+        details: {
+          emailAttempt,
+          reason,
+        },
+      },
+    });
+  }
+
   /**
-   * Fallback lokal khusus akun LEGACY_LOCAL (saat Console eksplisit mengembalikan accountExists=false)
-   * atau akun LOCAL_BYPASS (pengecualian eksplisit saat Console key/API tidak tersedia).
+   * Autentikasi lokal otoritatif untuk akun LOCAL_BYPASS (tanpa memanggil Console atau upsert user).
+   */
+  private async authenticateLocalBypass(
+    localUser: UserWithTenant,
+    email: string,
+    passwordPlain: string,
+    ipAddress: string,
+    userAgent: string,
+  ) {
+    if (localUser.isActive === false || Boolean(localUser.deletedAt)) {
+      await this.recordLoginFailure(
+        email,
+        ipAddress,
+        userAgent,
+        'Akun LOCAL_BYPASS dinonaktifkan atau dihapus',
+      );
+      throw new UnauthorizedException(
+        'Akun Anda sedang dinonaktifkan. Hubungi administrator.',
+      );
+    }
+
+    if (!localUser.password || !(await bcrypt.compare(passwordPlain, localUser.password))) {
+      await this.recordLoginFailure(
+        email,
+        ipAddress,
+        userAgent,
+        'Password lokal LOCAL_BYPASS keliru',
+      );
+      throw new UnauthorizedException('Alamat email atau password keliru.');
+    }
+
+    if (localUser.role !== 'superadmin' && localUser.tenant && isTrialExpired(localUser.tenant.metadata)) {
+      throw new ForbiddenException(
+        'Masa trial 14 hari akun Anda telah berakhir. Silakan hubungi tim kami untuk memperpanjang atau upgrade ke paket berbayar.',
+      );
+    }
+
+    return this.issueSession(localUser, ipAddress, userAgent, 'POST /auth/login', true);
+  }
+
+  /**
+   * Fallback lokal khusus akun LEGACY_LOCAL saat Console eksplisit mengembalikan accountExists=false.
    * Akun CONSOLE tidak pernah memakai fallback lokal. Tidak pernah mengubah state user/tenant.
    */
   private async tryLocalPasswordFallback(
-    email: string,
+    localUser: UserWithTenant | null,
     passwordPlain: string,
     consoleResult: ConsoleSsoVerifyResult | null,
     ipAddress: string,
     userAgent: string,
   ) {
-    let localUser;
-    try {
-      localUser = await this.prisma.user.findUnique({
-        where: { email },
-        include: { tenant: true },
-      });
-    } catch (err: any) {
-      this.logger.error(`[AuthService] Fallback lokal gagal query user: ${err?.message || err}`);
-      return null;
-    }
     if (!localUser || localUser.isActive === false || localUser.deletedAt) {
       return null;
     }
 
     const authSource = this.resolveAuthSource(localUser);
-    if (authSource === AuthSource.CONSOLE || !localUser.password) {
-      return null; // akun CONSOLE atau password kosong tidak pernah memakai fallback lokal
+    if (authSource !== AuthSource.LEGACY_LOCAL || !localUser.password) {
+      return null;
     }
 
-    if (authSource === AuthSource.LEGACY_LOCAL) {
-      if (consoleResult === null || consoleResult.accountExists !== false) {
-        return null;
-      }
-    } else if (authSource === AuthSource.LOCAL_BYPASS) {
-      if (consoleResult?.accountExists === true) {
-        return null;
-      }
+    if (consoleResult === null || consoleResult.accountExists !== false) {
+      return null;
     }
 
     const matches = await bcrypt.compare(passwordPlain, localUser.password);

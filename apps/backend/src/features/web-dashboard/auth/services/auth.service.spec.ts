@@ -791,8 +791,8 @@ describe('AuthService.login (Console adalah satu-satunya sumber kredensial, auto
         service.login({ email: 'inactive@legacy.com', passwordPlain: 'validPass' }, '127.0.0.1', 'ua'),
       ).rejects.toThrow(UnauthorizedException);
 
-      // 4) LOCAL_BYPASS during outage: deleted -> 401
-      (axios.post as jest.Mock).mockRejectedValueOnce(new Error('ECONNREFUSED'));
+      // 4) LOCAL_BYPASS: deleted -> 401 without calling Console
+      (axios.post as jest.Mock).mockClear();
       mockPrisma.user.findUnique.mockResolvedValueOnce({
         id: 'u-byp-del',
         email: 'deleted@bypass.com',
@@ -805,6 +805,144 @@ describe('AuthService.login (Console adalah satu-satunya sumber kredensial, auto
       await expect(
         service.login({ email: 'deleted@bypass.com', passwordPlain: 'validPass' }, '127.0.0.1', 'ua'),
       ).rejects.toThrow(UnauthorizedException);
+      expect(axios.post).not.toHaveBeenCalled();
+    });
+
+    it('LOCAL_BYPASS is authoritative before verifyWithConsole even when Console would return valid=true (no Console call or upsert)', async () => {
+      const hash = await bcrypt.hash('localBypassPass', 10);
+      (axios.post as jest.Mock).mockResolvedValue({
+        data: {
+          valid: true,
+          entitled: true,
+          accountExists: true,
+          customerId: 'cust-1',
+          customerName: 'PT Bypass',
+          chatbotTenantId: 't-bypass',
+        },
+      });
+      mockPrisma.user.findUnique.mockResolvedValueOnce({
+        id: 'u-byp-valid',
+        email: 'bypass@console.com',
+        name: 'Bypass User',
+        role: 'manager',
+        password: hash,
+        authSource: AuthSource.LOCAL_BYPASS,
+        isActive: true,
+        deletedAt: null,
+        tenantId: 't-bypass',
+        tenant: { id: 't-bypass', metadata: {} },
+      });
+      mockPrisma.refreshToken.create.mockResolvedValue({});
+      mockPrisma.auditLog.create.mockResolvedValue({});
+
+      const result = await service.login(
+        { email: 'bypass@console.com', passwordPlain: 'localBypassPass' },
+        '127.0.0.1',
+        'jest-agent',
+      );
+
+      expect(result.accessToken).toBeDefined();
+      expect(result.user.tenantId).toBe('t-bypass');
+      expect(axios.post).not.toHaveBeenCalled();
+      expect(mockPrisma.user.upsert).not.toHaveBeenCalled();
+    });
+
+    it('LOCAL_BYPASS is authoritative before verifyWithConsole even when Console email is known and SSO password is wrong (accountExists=true, valid=false)', async () => {
+      const hash = await bcrypt.hash('localBypassPass', 10);
+      (axios.post as jest.Mock).mockResolvedValue({
+        data: {
+          valid: false,
+          entitled: false,
+          accountExists: true,
+          customerId: null,
+          customerName: null,
+          chatbotTenantId: null,
+        },
+      });
+      mockPrisma.user.findUnique.mockResolvedValueOnce({
+        id: 'u-byp-wrong-sso',
+        email: 'bypass-known@console.com',
+        name: 'Bypass Known',
+        role: 'manager',
+        password: hash,
+        authSource: AuthSource.LOCAL_BYPASS,
+        isActive: true,
+        deletedAt: null,
+        tenantId: 't-bypass',
+        tenant: { id: 't-bypass', metadata: {} },
+      });
+      mockPrisma.refreshToken.create.mockResolvedValue({});
+      mockPrisma.auditLog.create.mockResolvedValue({});
+
+      const result = await service.login(
+        { email: 'bypass-known@console.com', passwordPlain: 'localBypassPass' },
+        '127.0.0.1',
+        'jest-agent',
+      );
+
+      expect(result.accessToken).toBeDefined();
+      expect(result.user.tenantId).toBe('t-bypass');
+      expect(axios.post).not.toHaveBeenCalled();
+      expect(mockPrisma.user.upsert).not.toHaveBeenCalled();
+    });
+
+    it('LOCAL_BYPASS enforces wrong password, inactive, and expired-trial checks without calling Console or upsert', async () => {
+      const hash = await bcrypt.hash('localBypassPass', 10);
+      mockPrisma.auditLog.create.mockResolvedValue({});
+
+      // Wrong local password
+      mockPrisma.user.findUnique.mockResolvedValueOnce({
+        id: 'u-byp-badpw',
+        email: 'bypass@local.com',
+        role: 'manager',
+        password: hash,
+        authSource: AuthSource.LOCAL_BYPASS,
+        isActive: true,
+        deletedAt: null,
+        tenantId: 't-bypass',
+        tenant: { id: 't-bypass', metadata: {} },
+      });
+      await expect(
+        service.login({ email: 'bypass@local.com', passwordPlain: 'wrongPass' }, '127.0.0.1', 'ua'),
+      ).rejects.toThrow(UnauthorizedException);
+
+      // Inactive user
+      mockPrisma.user.findUnique.mockResolvedValueOnce({
+        id: 'u-byp-inact',
+        email: 'bypass-inact@local.com',
+        role: 'manager',
+        password: hash,
+        authSource: AuthSource.LOCAL_BYPASS,
+        isActive: false,
+        deletedAt: null,
+        tenantId: 't-bypass',
+        tenant: { id: 't-bypass', metadata: {} },
+      });
+      await expect(
+        service.login({ email: 'bypass-inact@local.com', passwordPlain: 'localBypassPass' }, '127.0.0.1', 'ua'),
+      ).rejects.toThrow(UnauthorizedException);
+
+      // Expired trial tenant (non-superadmin)
+      mockPrisma.user.findUnique.mockResolvedValueOnce({
+        id: 'u-byp-trial',
+        email: 'bypass-trial@local.com',
+        role: 'manager',
+        password: hash,
+        authSource: AuthSource.LOCAL_BYPASS,
+        isActive: true,
+        deletedAt: null,
+        tenantId: 't-trial',
+        tenant: {
+          id: 't-trial',
+          metadata: { isTrial: true, trialExpiresAt: '2020-01-01T00:00:00.000Z' },
+        },
+      });
+      await expect(
+        service.login({ email: 'bypass-trial@local.com', passwordPlain: 'localBypassPass' }, '127.0.0.1', 'ua'),
+      ).rejects.toThrow(ForbiddenException);
+
+      expect(axios.post).not.toHaveBeenCalled();
+      expect(mockPrisma.user.upsert).not.toHaveBeenCalled();
     });
 
     it('register sets authSource=LEGACY_LOCAL for normal local registration', async () => {
