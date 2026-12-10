@@ -548,19 +548,31 @@ export class HrisAssistantService {
           media,
         );
     const userMessageId = userPersist?.id;
+    const saveDeferredUserTurn = () => {
+      const currentHistory = this.getHistory(memKey);
+      this.saveHistory(memKey, [
+        ...currentHistory,
+        { role: 'user', content: text },
+      ]);
+    };
 
     if (!this.openai) {
       const reply = 'Maaf, layanan AI Asisten HRD sedang belum dikonfigurasi.';
-      const botPersist = options?.skipBotPersist
-        ? undefined
-        : await this.persistAndEmit(tenantId, phone, 'bot', reply, source);
+      let botPersist: { id: string } | undefined;
+      if (options?.skipBotPersist) {
+        saveDeferredUserTurn();
+      } else {
+        botPersist = await this.persistAndEmit(tenantId, phone, 'bot', reply, source);
+      }
       return {
         handled: true,
         reply,
         employee,
         userMessageId,
         botMessageId: botPersist?.id,
-        ...(options?.skipBotPersist ? { deferredBotPersist: true } : {}),
+        ...(options?.skipBotPersist
+          ? { deferredBotPersist: true, deferredUserText: text }
+          : {}),
       };
     }
 
@@ -589,16 +601,21 @@ export class HrisAssistantService {
           `[HrisAssistant] Kuota harian tercapai tenant=${tenantId} used=${usedToday}/${dailyQuota}`,
         );
         const quotaReply = `Kuota harian Asisten HRD (${dailyQuota} balasan/hari) sudah habis. Silakan lanjutkan besok.`;
-        const botPersist = options?.skipBotPersist
-          ? undefined
-          : await this.persistAndEmit(tenantId, phone, 'bot', quotaReply, source);
+        let botPersist: { id: string } | undefined;
+        if (options?.skipBotPersist) {
+          saveDeferredUserTurn();
+        } else {
+          botPersist = await this.persistAndEmit(tenantId, phone, 'bot', quotaReply, source);
+        }
         return {
           handled: true,
           reply: quotaReply,
           employee,
           userMessageId,
           botMessageId: botPersist?.id,
-          ...(options?.skipBotPersist ? { deferredBotPersist: true } : {}),
+          ...(options?.skipBotPersist
+            ? { deferredBotPersist: true, deferredUserText: text }
+            : {}),
         };
       }
     }
@@ -670,16 +687,19 @@ export class HrisAssistantService {
     } catch (err: any) {
       this.logger.error(`[HrisAssistant] Error AI/tool loop tenant=${tenantId}: ${err?.message || err}`);
       const errReply = 'Maaf, terjadi gangguan saat memproses permintaan Anda. Silakan coba lagi sebentar.';
-      const botPersist = options?.skipBotPersist
-        ? undefined
-        : await this.persistAndEmit(
-            tenantId,
-            phone,
-            'bot',
-            errReply,
-            source,
-            toolCalls,
-          );
+      let botPersist: { id: string } | undefined;
+      if (options?.skipBotPersist) {
+        saveDeferredUserTurn();
+      } else {
+        botPersist = await this.persistAndEmit(
+          tenantId,
+          phone,
+          'bot',
+          errReply,
+          source,
+          toolCalls,
+        );
+      }
       return {
         handled: true,
         reply: errReply,
@@ -688,7 +708,9 @@ export class HrisAssistantService {
         employee,
         userMessageId,
         botMessageId: botPersist?.id,
-        ...(options?.skipBotPersist ? { deferredBotPersist: true } : {}),
+        ...(options?.skipBotPersist
+          ? { deferredBotPersist: true, deferredUserText: text }
+          : {}),
       };
     }
 
@@ -699,10 +721,7 @@ export class HrisAssistantService {
     if (options?.skipBotPersist) {
       // Simpan giliran user segera agar konteks tetap terjaga walau kirim balasan WAHA gagal;
       // giliran assistant baru dikomit di recordBotReply setelah kirim WAHA sukses.
-      this.saveHistory(memKey, [
-        ...history,
-        { role: 'user', content: text },
-      ]);
+      saveDeferredUserTurn();
     } else {
       this.saveHistory(memKey, [
         ...history,

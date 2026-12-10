@@ -1147,8 +1147,9 @@ export function ChatbotPage() {
 
   // Takeover & outgoing send state
   const [takingOver, setTakingOver] = useState(false);
-  const [sendingConvId, setSendingConvId] = useState<string | null>(null);
-  const isSending = Boolean(activeId && sendingConvId === activeId);
+  const [sendingCounts, setSendingCounts] = useState<Record<string, number>>({});
+  const sendingCountsRef = useRef<Record<string, number>>({});
+  const isSending = Boolean(activeId && (sendingCounts[activeId] || 0) > 0);
   const [sendError, setSendError] = useState<string | null>(null);
   const [imagePreview, setImagePreview] = useState<{ base64: string; mimeType: string; name: string } | null>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -1692,7 +1693,14 @@ export function ChatbotPage() {
     onCommitted: () => void,
     fallbackErrorMessage: string,
   ) {
-    setSendingConvId(targetConversationId);
+    sendingCountsRef.current = {
+      ...sendingCountsRef.current,
+      [targetConversationId]: (sendingCountsRef.current[targetConversationId] || 0) + 1,
+    };
+    setSendingCounts((prev) => ({
+      ...prev,
+      [targetConversationId]: (prev[targetConversationId] || 0) + 1,
+    }));
     if (activeIdRef.current === targetConversationId) {
       setSendError(null);
     }
@@ -1782,9 +1790,25 @@ export function ChatbotPage() {
       }
       toast.error(fallbackErrorMessage);
     } finally {
-      setSendingConvId((prev) =>
-        prev === targetConversationId ? null : prev,
-      );
+      const nextRef = { ...sendingCountsRef.current };
+      const remainingRef = (nextRef[targetConversationId] || 0) - 1;
+      if (remainingRef <= 0) {
+        delete nextRef[targetConversationId];
+      } else {
+        nextRef[targetConversationId] = remainingRef;
+      }
+      sendingCountsRef.current = nextRef;
+
+      setSendingCounts((prev) => {
+        const next = { ...prev };
+        const remaining = (next[targetConversationId] || 0) - 1;
+        if (remaining <= 0) {
+          delete next[targetConversationId];
+        } else {
+          next[targetConversationId] = remaining;
+        }
+        return next;
+      });
     }
   }
 
@@ -1797,7 +1821,7 @@ export function ChatbotPage() {
       !targetConversationId ||
       !sessionId ||
       !activeContact ||
-      sendingConvId === targetConversationId
+      (sendingCountsRef.current[targetConversationId] || 0) > 0
     ) {
       return;
     }
