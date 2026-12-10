@@ -3,6 +3,7 @@ import { TenantService, isTrialExpired } from './tenant.service';
 import { PrismaService } from '../../../core/prisma/prisma.service';
 import { DataAgentService } from '../../knowledge-ingest/data-agent.service';
 import { NotFoundException, BadRequestException } from '@nestjs/common';
+import { AuthSource } from '@prisma/client';
 
 describe('isTrialExpired (satu sumber dipakai AuthService & HrisAssistantService)', () => {
   it('bukan trial sama sekali: tidak dianggap kedaluwarsa', () => {
@@ -274,6 +275,14 @@ describe('TenantService', () => {
         email: 'staf2@bronze.com',
       });
       expect(res.id).toBe('u-2');
+      expect(mockPrisma.user.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            email: 'staf2@bronze.com',
+            authSource: AuthSource.LEGACY_LOCAL,
+          }),
+        }),
+      );
     });
 
     it('harus mengizinkan pembuatan staf untuk Lite jika memiliki add-on user ekstra', async () => {

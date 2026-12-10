@@ -1,5 +1,6 @@
 import { INestApplication } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { AuthSource } from '@prisma/client';
 import request from 'supertest';
 import axios from 'axios';
 import * as bcrypt from 'bcrypt';
@@ -46,24 +47,38 @@ describe('Skenario SSO: federasi login Chatbot <-> ZAF Console', () => {
       .post('/api/v1/auth/login')
       .send({ email, passwordPlain });
 
-  describe('CONSOLE_SSO_KEY belum diisi: federasi mati total, murni lokal', () => {
+  describe('CONSOLE_SSO_KEY belum diisi: hanya LOCAL_BYPASS yang diizinkan lokal, LEGACY_LOCAL ditolak', () => {
     beforeEach(async () => {
       context = await buildApp({ CONSOLE_SSO_KEY: undefined });
       app = context.app;
     });
 
-    it('tidak pernah memanggil Console sama sekali', async () => {
-      context.mockPrisma.user.findUnique.mockResolvedValue({
+    it('tidak pernah memanggil Console sama sekali; mengizinkan LOCAL_BYPASS dan menolak LEGACY_LOCAL', async () => {
+      context.mockPrisma.user.findUnique.mockResolvedValueOnce({
         id: 'u1',
         email: 'legacy@example.com',
         password: 'hashed_pw',
+        authSource: AuthSource.LEGACY_LOCAL,
         role: 'manager',
         tenantId: 'tenant-legacy',
         deletedAt: null,
       });
       (bcrypt.compare as jest.Mock).mockResolvedValue(true);
 
-      const res = await login('legacy@example.com', 'CorrectLocalPassword');
+      const denied = await login('legacy@example.com', 'CorrectLocalPassword');
+      expect(denied.status).toBe(401);
+
+      context.mockPrisma.user.findUnique.mockResolvedValueOnce({
+        id: 'u-bypass',
+        email: 'bypass@example.com',
+        password: 'hashed_pw',
+        authSource: AuthSource.LOCAL_BYPASS,
+        role: 'superadmin',
+        tenantId: 'tenant-legacy',
+        deletedAt: null,
+      });
+
+      const res = await login('bypass@example.com', 'CorrectLocalPassword');
 
       expect(res.status).toBe(200);
       expect(res.body.user.tenantId).toBe('tenant-legacy');
@@ -157,19 +172,33 @@ describe('Skenario SSO: federasi login Chatbot <-> ZAF Console', () => {
       );
     });
 
-    it('Console tidak terjangkau (network error): jatuh ke pengecekan password lokal, tetap bisa login', async () => {
+    it('Console tidak terjangkau (network error): menolak LEGACY_LOCAL, mengizinkan LOCAL_BYPASS', async () => {
       (axios.post as jest.Mock).mockRejectedValue(new Error('ECONNREFUSED'));
-      context.mockPrisma.user.findUnique.mockResolvedValue({
+      context.mockPrisma.user.findUnique.mockResolvedValueOnce({
         id: 'u1',
         email: 'offline@example.com',
         password: 'hashed_pw',
+        authSource: AuthSource.LEGACY_LOCAL,
         role: 'manager',
         tenantId: 'tenant-offline',
         deletedAt: null,
       });
       (bcrypt.compare as jest.Mock).mockResolvedValue(true);
 
-      const res = await login('offline@example.com', 'CorrectLocalPassword');
+      const denied = await login('offline@example.com', 'CorrectLocalPassword');
+      expect(denied.status).toBe(401);
+
+      context.mockPrisma.user.findUnique.mockResolvedValueOnce({
+        id: 'u-bypass',
+        email: 'bypass-offline@example.com',
+        password: 'hashed_pw',
+        authSource: AuthSource.LOCAL_BYPASS,
+        role: 'superadmin',
+        tenantId: 'tenant-offline',
+        deletedAt: null,
+      });
+
+      const res = await login('bypass-offline@example.com', 'CorrectLocalPassword');
 
       expect(res.status).toBe(200);
       expect(res.body.user.tenantId).toBe('tenant-offline');

@@ -5,6 +5,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
+import { AuthSource } from '@prisma/client';
 import { PrismaService } from '../../../core/prisma/prisma.service';
 import { OnboardingDto } from './dto/onboarding.dto';
 import { DataAgentService } from '../../knowledge-ingest/data-agent.service';
@@ -1838,6 +1839,7 @@ Berikan jawaban yang natural seperti CS manusia sungguhan. Jangan menggunakan ba
           name: data.managerName,
           email: data.managerEmail,
           password: '', // ponytail: login hanya via ZAF Console, tidak ada password lokal
+          authSource: AuthSource.CONSOLE,
           role: 'manager',
           tenantId: newTenant.id,
         },
@@ -1979,6 +1981,7 @@ Berikan jawaban yang natural seperti CS manusia sungguhan. Jangan menggunakan ba
         name: data.name,
         email: data.email.trim().toLowerCase(),
         password: hashedPassword,
+        authSource: AuthSource.LEGACY_LOCAL,
         role: requestedRole,
         tenantId: tenant.id,
       },
@@ -2113,7 +2116,7 @@ Berikan jawaban yang natural seperti CS manusia sungguhan. Jangan menggunakan ba
     }
     if (typeof data.isActive === 'boolean') updateData.isActive = data.isActive;
     if (data.password && data.password.trim()) {
-      if (user.password === '' && !callerIsSuperadmin) {
+      if ((user.authSource === AuthSource.CONSOLE || user.password === '') && !callerIsSuperadmin) {
         throw new ForbiddenException(
           'Akun SSO Console tidak dapat diubah passwordnya secara lokal.',
         );

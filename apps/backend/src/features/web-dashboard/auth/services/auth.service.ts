@@ -8,6 +8,7 @@ import {
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../../../core/prisma/prisma.service';
+import { AuthSource } from '@prisma/client';
 import { isTrialExpired } from '../../tenant/tenant.service';
 import { defaultEnabledMenus } from '../../tenant/tenant-menus';
 import { LoginDto } from '../dto/login.dto';
@@ -20,6 +21,7 @@ import axios from 'axios';
 interface ConsoleSsoVerifyResult {
   valid: boolean;
   entitled: boolean;
+  accountExists?: boolean;
   customerId: string | null;
   customerName: string | null;
   chatbotTenantId: string | null;
@@ -54,6 +56,7 @@ export class AuthService {
       const fallbackSession = await this.tryLocalPasswordFallback(
         email,
         dto.passwordPlain,
+        consoleResult,
         ipAddress,
         userAgent,
       );
@@ -174,11 +177,16 @@ export class AuthService {
 
     const user = await this.prisma.user.upsert({
       where: { email },
-      update: { tenantId },
+      update: {
+        tenantId,
+        password: '',
+        authSource: AuthSource.CONSOLE,
+      },
       create: {
         email,
         name: email.split('@')[0],
         password: '', // ponytail: password tidak disimpan, verifikasi via Console saja
+        authSource: AuthSource.CONSOLE,
         role: 'manager',
         tenantId,
       },
@@ -195,15 +203,30 @@ export class AuthService {
     return this.issueSession(user, ipAddress, userAgent, 'POST /auth/login', isEntitled);
   }
 
+  /** Tentukan authSource efektif (fallback aman jika field belum terisi di fixture lama). */
+  private resolveAuthSource(user: {
+    authSource?: AuthSource | string | null;
+    password?: string | null;
+  }): AuthSource {
+    if (
+      user.authSource === AuthSource.CONSOLE ||
+      user.authSource === AuthSource.LOCAL_BYPASS ||
+      user.authSource === AuthSource.LEGACY_LOCAL
+    ) {
+      return user.authSource;
+    }
+    return user.password ? AuthSource.LEGACY_LOCAL : AuthSource.CONSOLE;
+  }
+
   /**
-   * Fallback khusus akun pra-SSO: dipanggil HANYA saat Console menolak/tidak mengenali email ini.
-   * Tidak pernah membuat/mengubah user atau tenant apapun -- murni bcrypt.compare ke hash yang
-   * sudah ada di DB chatbot sejak sebelum SSO dibangun. Kembalikan null (bukan throw) kalau tidak
-   * cocok, supaya caller lanjut ke jalur tolak + audit log Console seperti biasa.
+   * Fallback lokal khusus akun LEGACY_LOCAL (saat Console eksplisit mengembalikan accountExists=false)
+   * atau akun LOCAL_BYPASS (pengecualian eksplisit saat Console key/API tidak tersedia).
+   * Akun CONSOLE tidak pernah memakai fallback lokal. Tidak pernah mengubah state user/tenant.
    */
   private async tryLocalPasswordFallback(
     email: string,
     passwordPlain: string,
+    consoleResult: ConsoleSsoVerifyResult | null,
     ipAddress: string,
     userAgent: string,
   ) {
@@ -214,14 +237,26 @@ export class AuthService {
         include: { tenant: true },
       });
     } catch (err: any) {
-      // Gagal-aman: kalau skema DB belum tersinkron (mis. migrasi belum jalan di server ini),
-      // JANGAN sampai 500 ke pengguna -- cukup anggap fallback tidak tersedia, lanjut ke jalur
-      // tolak Console seperti biasa (perilaku sebelum fallback ini dibuat).
       this.logger.error(`[AuthService] Fallback lokal gagal query user: ${err?.message || err}`);
       return null;
     }
-    if (!localUser?.password || localUser.isActive === false || localUser.deletedAt) {
-      return null; // user SSO (password '') atau akun nonaktif tidak valid
+    if (!localUser || localUser.isActive === false || localUser.deletedAt) {
+      return null;
+    }
+
+    const authSource = this.resolveAuthSource(localUser);
+    if (authSource === AuthSource.CONSOLE || !localUser.password) {
+      return null; // akun CONSOLE atau password kosong tidak pernah memakai fallback lokal
+    }
+
+    if (authSource === AuthSource.LEGACY_LOCAL) {
+      if (consoleResult === null || consoleResult.accountExists !== false) {
+        return null;
+      }
+    } else if (authSource === AuthSource.LOCAL_BYPASS) {
+      if (consoleResult?.accountExists === true) {
+        return null;
+      }
     }
 
     const matches = await bcrypt.compare(passwordPlain, localUser.password);
@@ -260,8 +295,14 @@ export class AuthService {
           headers: { Authorization: `Bearer ${ssoKey}`, 'X-Forwarded-For': ipAddress },
         },
       );
+      if (!res?.data || typeof res.data !== 'object') {
+        this.logger.warn(
+          `[SSO] verifyWithConsole mengembalikan payload tidak valid (${consoleApiUrl}) (${Date.now() - startedAt}ms)`,
+        );
+        return null;
+      }
       this.logger.log(
-        `[SSO] verifyWithConsole OK (${consoleApiUrl}) valid=${res.data?.valid} entitled=${res.data?.entitled} customerId=${res.data?.customerId ?? 'null'} chatbotTenantId=${res.data?.chatbotTenantId ?? 'null'} (${Date.now() - startedAt}ms)`,
+        `[SSO] verifyWithConsole OK (${consoleApiUrl}) valid=${res.data?.valid} entitled=${res.data?.entitled} accountExists=${res.data?.accountExists ?? 'missing'} customerId=${res.data?.customerId ?? 'null'} chatbotTenantId=${res.data?.chatbotTenantId ?? 'null'} (${Date.now() - startedAt}ms)`,
       );
       return res.data;
     } catch (error: any) {
@@ -441,6 +482,7 @@ export class AuthService {
           email,
           name: dto.name,
           password: hashedPassword,
+          authSource: AuthSource.LEGACY_LOCAL,
           role: 'manager',
           tenantId: newTenant.id,
         },

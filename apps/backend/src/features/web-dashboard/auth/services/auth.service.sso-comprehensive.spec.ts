@@ -4,6 +4,7 @@ import { PrismaService } from '../../../../core/prisma/prisma.service';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { UnauthorizedException, ForbiddenException } from '@nestjs/common';
+import { AuthSource } from '@prisma/client';
 import axios from 'axios';
 import * as bcrypt from 'bcrypt';
 
@@ -419,6 +420,7 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
         name: 'Superadmin',
         role: 'superadmin',
         password: localPassHash,
+        authSource: AuthSource.LOCAL_BYPASS,
         tenantId: null,
         tenant: null,
       });
@@ -635,20 +637,36 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
   // C. Fallback Console Tidak Tersedia
   // =========================================================================
   describe('C. Fallback Console Tidak Tersedia', () => {
-    it('C-01: Console ECONNREFUSED + user lokal ada + password cocok -> 200 pakai tenant lama', async () => {
-      (axios.post as jest.Mock).mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    it('C-01: Console ECONNREFUSED -> LEGACY_LOCAL ditolak 401, LOCAL_BYPASS berhasil 200', async () => {
+      (axios.post as jest.Mock).mockRejectedValue(new Error('ECONNREFUSED'));
       mockPrisma.user.findUnique.mockResolvedValueOnce({
         id: 'u-legacy',
         email: 'legacy@toko.com',
         name: 'Legacy',
         role: 'manager',
         password: localPassHash,
+        authSource: AuthSource.LEGACY_LOCAL,
+        tenantId: 'tenant-local',
+        tenant: { id: 'tenant-local', metadata: {} },
+      });
+
+      await expect(
+        service.login({ email: 'legacy@toko.com', passwordPlain: 'localpass' }, '127.0.0.1', 'jest-ua'),
+      ).rejects.toThrow(UnauthorizedException);
+
+      mockPrisma.user.findUnique.mockResolvedValueOnce({
+        id: 'u-bypass',
+        email: 'bypass@toko.com',
+        name: 'Bypass',
+        role: 'superadmin',
+        password: localPassHash,
+        authSource: AuthSource.LOCAL_BYPASS,
         tenantId: 'tenant-local',
         tenant: { id: 'tenant-local', metadata: {} },
       });
 
       const res = await service.login(
-        { email: 'legacy@toko.com', passwordPlain: 'localpass' },
+        { email: 'bypass@toko.com', passwordPlain: 'localpass' },
         '127.0.0.1',
         'jest-ua',
       );
@@ -682,20 +700,36 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
       expect(mockPrisma.tenant.create).not.toHaveBeenCalled();
     });
 
-    it('C-04: Console timeout (3s) -> fallback lokal berhasil', async () => {
-      (axios.post as jest.Mock).mockRejectedValueOnce(new Error('timeout of 3000ms exceeded'));
+    it('C-04: Console timeout (3s) -> LEGACY_LOCAL ditolak 401, LOCAL_BYPASS berhasil 200', async () => {
+      (axios.post as jest.Mock).mockRejectedValue(new Error('timeout of 3000ms exceeded'));
       mockPrisma.user.findUnique.mockResolvedValueOnce({
-        id: 'u-timeout',
+        id: 'u-timeout-legacy',
         email: 'legacy@toko.com',
         name: 'Legacy',
         role: 'manager',
         password: localPassHash,
+        authSource: AuthSource.LEGACY_LOCAL,
+        tenantId: 'tenant-local',
+        tenant: { id: 'tenant-local', metadata: {} },
+      });
+
+      await expect(
+        service.login({ email: 'legacy@toko.com', passwordPlain: 'localpass' }, '127.0.0.1', 'jest-ua'),
+      ).rejects.toThrow(UnauthorizedException);
+
+      mockPrisma.user.findUnique.mockResolvedValueOnce({
+        id: 'u-timeout',
+        email: 'bypass@toko.com',
+        name: 'Bypass',
+        role: 'manager',
+        password: localPassHash,
+        authSource: AuthSource.LOCAL_BYPASS,
         tenantId: 'tenant-local',
         tenant: { id: 'tenant-local', metadata: {} },
       });
 
       const res = await service.login(
-        { email: 'legacy@toko.com', passwordPlain: 'localpass' },
+        { email: 'bypass@toko.com', passwordPlain: 'localpass' },
         '127.0.0.1',
         'jest-ua',
       );
@@ -731,16 +765,32 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
   // D. Konfigurasi & Environment
   // =========================================================================
   describe('D. Konfigurasi & Environment', () => {
-    it('D-01: CONSOLE_SSO_KEY undefined -> mode lokal murni, axios tidak dipanggil', async () => {
+    it('D-01: CONSOLE_SSO_KEY undefined -> axios tidak dipanggil; LOCAL_BYPASS berhasil, LEGACY_LOCAL ditolak', async () => {
       (mockConfigService.get as jest.Mock).mockImplementation((key: string, d?: any) =>
         key === 'CONSOLE_SSO_KEY' ? undefined : baseConfigGet(key, d),
       );
+      mockPrisma.user.findUnique.mockResolvedValueOnce({
+        id: 'u-leg',
+        email: 'legacy@local.com',
+        name: 'Legacy',
+        role: 'manager',
+        password: localPassHash,
+        authSource: AuthSource.LEGACY_LOCAL,
+        tenantId: 't-loc',
+        tenant: { id: 't-loc', metadata: {} },
+      });
+
+      await expect(
+        service.login({ email: 'legacy@local.com', passwordPlain: 'localpass' }, '127.0.0.1', 'jest-ua'),
+      ).rejects.toThrow(UnauthorizedException);
+
       mockPrisma.user.findUnique.mockResolvedValueOnce({
         id: 'u-loc',
         email: 'admin@local.com',
         name: 'Admin',
         role: 'manager',
         password: localPassHash,
+        authSource: AuthSource.LOCAL_BYPASS,
         tenantId: 't-loc',
         tenant: { id: 't-loc', metadata: {} },
       });
@@ -767,7 +817,7 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
       ).rejects.toThrow(UnauthorizedException);
     });
 
-    it('D-03: CONSOLE_SSO_KEY empty string "" -> mode lokal murni', async () => {
+    it('D-03: CONSOLE_SSO_KEY empty string "" -> LOCAL_BYPASS berhasil tanpa memanggil axios', async () => {
       (mockConfigService.get as jest.Mock).mockImplementation((key: string, d?: any) =>
         key === 'CONSOLE_SSO_KEY' ? '' : baseConfigGet(key, d),
       );
@@ -777,6 +827,7 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
         name: 'Admin',
         role: 'manager',
         password: localPassHash,
+        authSource: AuthSource.LOCAL_BYPASS,
         tenantId: 't-loc',
         tenant: { id: 't-loc', metadata: {} },
       });
@@ -906,12 +957,15 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
     });
 
     it('E-03: Trial expired pada local fallback -> 403 ForbiddenException', async () => {
-      (axios.post as jest.Mock).mockRejectedValueOnce(new Error('ECONNREFUSED'));
+      (axios.post as jest.Mock).mockResolvedValueOnce({
+        data: { valid: false, entitled: false, accountExists: false, customerId: null, customerName: null, chatbotTenantId: null },
+      });
       mockPrisma.user.findUnique.mockResolvedValueOnce({
         id: 'u1',
         email: 'legacy@t1.com',
         role: 'manager',
         password: localPassHash,
+        authSource: AuthSource.LEGACY_LOCAL,
         tenantId: 't1',
         tenant: { id: 't1', metadata: { isTrial: true, trialExpiresAt: '2020-01-01T00:00:00Z' } },
       });
@@ -1212,7 +1266,11 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
       expect(mockPrisma.user.upsert).toHaveBeenCalledWith(
         expect.objectContaining({
           where: { email: 'owner@abc.com' },
-          update: { tenantId: 't-abc' },
+          update: {
+            tenantId: 't-abc',
+            password: '',
+            authSource: AuthSource.CONSOLE,
+          },
         }),
       );
     });
@@ -1235,16 +1293,17 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
       await service.login({ email: 'sso@abc.com', passwordPlain: 'secret' }, '127.0.0.1', 'ua');
       expect(mockPrisma.user.upsert).toHaveBeenCalledWith(
         expect.objectContaining({
-          create: expect.objectContaining({ password: '' }),
+          create: expect.objectContaining({ password: '', authSource: AuthSource.CONSOLE }),
         }),
       );
 
-      // Saat Console mati, user dengan password '' tidak boleh lolos fallback
+      // Saat Console mati, user CONSOLE tidak boleh lolos fallback
       (axios.post as jest.Mock).mockRejectedValueOnce(new Error('ECONNREFUSED'));
       mockPrisma.user.findUnique.mockResolvedValueOnce({
         id: 'u-sso',
         email: 'sso@abc.com',
         password: '',
+        authSource: AuthSource.CONSOLE,
         tenantId: 't-abc',
       });
       await expect(

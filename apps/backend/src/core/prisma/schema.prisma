@@ -10,13 +10,20 @@ datasource db {
   extensions = [vector]
 }
 
+enum AuthSource {
+  LEGACY_LOCAL
+  LOCAL_BYPASS
+  CONSOLE
+}
+
 //membuat model user
 model User {
-  id        String    @id @default(uuid()) // Diubah ke UUID sesuai TDD Halaman 4
-  name      String?   @db.VarChar(100) // VARCHAR(100) Nullable sesuai TDD Halaman 4
-  email     String    @unique @db.VarChar(150) // VARCHAR(150) sesuai TDD Halaman 4
-  password  String    @db.VarChar(255) // VARCHAR(255) sesuai TDD Halaman 4
-  isActive  Boolean   @default(true) @map("is_active") // Ditambahkan sesuai TDD Halaman 4
+  id         String     @id @default(uuid()) // Diubah ke UUID sesuai TDD Halaman 4
+  name       String?    @db.VarChar(100) // VARCHAR(100) Nullable sesuai TDD Halaman 4
+  email      String     @unique @db.VarChar(150) // VARCHAR(150) sesuai TDD Halaman 4
+  password   String     @db.VarChar(255) // VARCHAR(255) sesuai TDD Halaman 4
+  authSource AuthSource @default(LEGACY_LOCAL) @map("auth_source")
+  isActive   Boolean    @default(true) @map("is_active") // Ditambahkan sesuai TDD Halaman 4
   lastLogin DateTime? @map("last_login") // Ditambahkan sesuai TDD Halaman 4
   role      String    @default("USER") @db.VarChar(20)
   createdAt DateTime  @default(now()) @map("created_at")

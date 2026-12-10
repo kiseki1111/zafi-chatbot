@@ -1,4 +1,4 @@
-import { PrismaClient } from '@prisma/client';
+import { PrismaClient, AuthSource } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 
 const prisma = new PrismaClient();
@@ -11,11 +11,12 @@ async function main() {
   // 1. Seed Superadmin
   const superadmin = await prisma.user.upsert({
     where: { email: 'superadmin@umkm.id' },
-    update: { role: 'superadmin' },
+    update: { role: 'superadmin', authSource: AuthSource.LOCAL_BYPASS },
     create: {
       email: 'superadmin@umkm.id',
       name: 'Super Admin Master',
       password: defaultPassword,
+      authSource: AuthSource.LOCAL_BYPASS,
       role: 'superadmin',
     },
   });
@@ -132,6 +133,7 @@ async function main() {
       where: { email: acc.email },
       update: {
         password: pwHash,
+        authSource: AuthSource.LEGACY_LOCAL,
         tenantId: tenant.id,
         role: 'manager',
       },
@@ -139,6 +141,7 @@ async function main() {
         name: `Manager ${acc.plan.toUpperCase()}`,
         email: acc.email,
         password: pwHash,
+        authSource: AuthSource.LEGACY_LOCAL,
         role: 'manager',
         tenantId: tenant.id,
       },

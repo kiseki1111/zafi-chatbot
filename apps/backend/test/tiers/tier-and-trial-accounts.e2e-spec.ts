@@ -1,4 +1,5 @@
 import { INestApplication } from '@nestjs/common';
+import { AuthSource } from '@prisma/client';
 import request from 'supertest';
 import * as bcrypt from 'bcrypt';
 
@@ -121,6 +122,7 @@ describe('Tier & Trial Accounts E2E Test Suite (All Tiers & 14-Day Trial Lifecyc
         id: 'user-trial-active',
         email: 'trial.aktif@perusahaan.com',
         password: 'hashed_password_mock',
+        authSource: AuthSource.LOCAL_BYPASS,
         role: 'manager',
         isActive: true,
         tenantId: activeTrialTenant.id,
@@ -162,6 +164,7 @@ describe('Tier & Trial Accounts E2E Test Suite (All Tiers & 14-Day Trial Lifecyc
         id: 'user-trial-expired',
         email: 'trial.habis@perusahaan.com',
         password: 'hashed_password_mock',
+        authSource: AuthSource.LOCAL_BYPASS,
         role: 'manager',
         isActive: true,
         tenantId: expiredTrialTenant.id,
@@ -186,6 +189,7 @@ describe('Tier & Trial Accounts E2E Test Suite (All Tiers & 14-Day Trial Lifecyc
         id: 'admin-platform',
         email: 'superadmin@platform.internal',
         password: 'hashed_password_mock',
+        authSource: AuthSource.LOCAL_BYPASS,
         role: 'superadmin',
         isActive: true,
         tenantId: null,
