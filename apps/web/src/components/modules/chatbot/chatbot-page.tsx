@@ -68,7 +68,9 @@ import {
   FileText,
   HelpCircle,
   Flame,
+  Clock,
 } from "lucide-react";
+import { toast } from "sonner";
 import { useMenuGuide } from "@/lib/use-menu-guide";
 import { MenuGuideBanner } from "@/components/dashboard/menu-guide-banner";
 import type {
@@ -244,7 +246,18 @@ function formatContactLastMessageAt(dateInput?: string | number | Date | null): 
 
 // ---------- Sub-components ----------
 
+function normalizeMessageStatus(rawStatus?: string | null): MessageStatus {
+  const s = String(rawStatus || "").trim().toUpperCase();
+  if (s === "SENT") return "sent";
+  if (s === "DELIVERED") return "delivered";
+  if (s === "READ" || s === "PLAYED") return "read";
+  if (s === "ERROR" || s === "FAILED") return "failed";
+  return "pending";
+}
+
 function StatusTicks({ status }: { status: MessageStatus }) {
+  if (status === "pending")
+    return <Clock className="h-3.5 w-3.5 text-white/70" aria-label="Mengirim" />;
   if (status === "sent")
     return <Check className="h-3.5 w-3.5 text-white/70" aria-label="Terkirim" />;
   if (status === "delivered")
@@ -916,51 +929,129 @@ export function ChatbotPage() {
   const [sessions, setSessions] = useState<{id: string, name: string, status: string, battery?: number}[]>([]);
   const sessionId = activeSessionId || "";
   const setSessionId = setActiveSessionId;
-  
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+
   useEffect(() => {
-    const query = user?.tenantId && user.role !== 'superadmin' ? `?tenantId=${user.tenantId}` : '';
-    fetch(`/api/v1/waha/instances${query}`)
-      .then(res => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
-      .then(data => {
-         let sessionsData = data;
-         if (data && data.data && Array.isArray(data.data)) {
-           sessionsData = data.data;
-         }
-         let mapped: any[] = [];
-         if (Array.isArray(sessionsData)) {
-           // Pertahankan sesi CS yang sedang terputus agar riwayat chat tetap bisa dilihat;
-           // hanya kecualikan sesi asisten internal (`asisten-*`). Prioritaskan sesi WORKING di urutan atas.
-           mapped = sessionsData
-             .filter((d: any) => {
-               const sName = String(d?.instanceName || d?.name || '').toLowerCase();
-               return sName && !sName.startsWith('asisten-');
-             })
-             .map((d: any) => ({
-               id: d.instanceName || d.name,
-               name: d.name || d.instanceName,
-               status: d.status?.toLowerCase() || 'stopped',
-             }))
-             .sort((a, b) => {
-               const aWorking = a.status === 'working' || a.status === 'connected' ? 0 : 1;
-               const bWorking = b.status === 'working' || b.status === 'connected' ? 0 : 1;
-               return aWorking - bWorking;
-             });
-         }
-         // ponytail: jika hanya 1 sesi, otomatis pilih langsung
-         setSessions(mapped);
-         if (mapped.length === 1) {
-           setSessionId(mapped[0].id);
-         } else if (mapped.length > 1) {
-           if (!sessionId || !mapped.some((m) => m.id === sessionId)) {
-             setSessionId(mapped[0].id);
-           }
-         } else {
-           setSessionId("");
-         }
-      }).catch(() => {
-        setSessions([]);
-        setSessionId("");
-      });
+    let isMounted = true;
+    let inFlight = false;
+    let stopped = false;
+    let consecutiveErrors = 0;
+    let lastCheckedAt = 0;
+    const FOCUS_COOLDOWN_MS = 10_000;
+    const ACTIVE_REFRESH_MS = 30_000;
+
+    const markSessionsOffline = () => {
+      setSessions((prev) =>
+        prev.map((s) => (s.status === "working" ? { ...s, status: "offline" } : s)),
+      );
+    };
+
+    const refreshSessions = async (force = false) => {
+      if (!isMounted || stopped || inFlight) return;
+      if (!force && typeof document !== "undefined" && document.hidden) return;
+      const now = Date.now();
+      if (!force && now - lastCheckedAt < FOCUS_COOLDOWN_MS) return;
+
+      inFlight = true;
+      lastCheckedAt = now;
+      try {
+        const query =
+          user?.tenantId && user.role !== "superadmin"
+            ? `?tenantId=${user.tenantId}`
+            : "";
+        const res = await fetch(`/api/v1/waha/instances${query}`);
+        if (res.status === 401 || res.status === 403) {
+          stopped = true;
+          if (isMounted) markSessionsOffline();
+          return;
+        }
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        if (!isMounted) return;
+        consecutiveErrors = 0;
+
+        let sessionsData = data;
+        if (data && data.data && Array.isArray(data.data)) {
+          sessionsData = data.data;
+        }
+        let mapped: { id: string; name: string; status: string }[] = [];
+        if (Array.isArray(sessionsData)) {
+          // Pertahankan sesi CS yang sedang terputus agar riwayat chat tetap bisa dilihat;
+          // hanya kecualikan sesi asisten internal (`asisten-*`). Prioritaskan sesi WORKING di urutan atas.
+          mapped = sessionsData
+            .filter((d: any) => {
+              const sName = String(d?.instanceName || d?.name || "").toLowerCase();
+              return sName && !sName.startsWith("asisten-");
+            })
+            .map((d: any) => {
+              const rawStatus = String(d?.status || "").toUpperCase();
+              return {
+                id: d.instanceName || d.name,
+                name: d.name || d.instanceName,
+                status:
+                  rawStatus === "WORKING"
+                    ? "working"
+                    : rawStatus
+                      ? rawStatus.toLowerCase()
+                      : "offline",
+              };
+            })
+            .sort((a, b) => {
+              const aWorking = a.status === "working" ? 0 : 1;
+              const bWorking = b.status === "working" ? 0 : 1;
+              return aWorking - bWorking;
+            });
+        }
+
+        setSessions(mapped);
+        const currentSelected = sessionIdRef.current;
+        if (mapped.length === 1) {
+          if (currentSelected !== mapped[0].id) setSessionId(mapped[0].id);
+        } else if (mapped.length > 1) {
+          if (!currentSelected || !mapped.some((m) => m.id === currentSelected)) {
+            setSessionId(mapped[0].id);
+          }
+        } else if (currentSelected) {
+          setSessionId("");
+        }
+      } catch {
+        consecutiveErrors += 1;
+        if (isMounted) markSessionsOffline();
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    refreshSessions(true);
+
+    const onActiveFocus = () => {
+      if (!stopped) {
+        consecutiveErrors = 0;
+        refreshSessions(false);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        onActiveFocus();
+      }
+    };
+    const interval = setInterval(() => {
+      if (consecutiveErrors >= 5) return;
+      refreshSessions(false);
+    }, ACTIVE_REFRESH_MS);
+
+    window.addEventListener("focus", onActiveFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
+      window.removeEventListener("focus", onActiveFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [user?.tenantId, user?.role]);
 
   const activeSession = useMemo(
@@ -1176,7 +1267,7 @@ export function ChatbotPage() {
           contactId: m.conversationId,
           direction: m.senderType === 'customer' ? 'in' : 'out',
           text: m.content,
-          status: m.status?.toLowerCase() || 'sent',
+          status: normalizeMessageStatus(m.status),
           timestamp: formatTime24(m.createdAt),
           createdAt: m.createdAt,
           isAI: m.senderType === 'bot' || m.senderType === 'ai',
@@ -1270,7 +1361,7 @@ export function ChatbotPage() {
                 contactId: m.conversationId,
                 direction: m.senderType === 'customer' ? 'in' : 'out',
                 text: m.content,
-                status: m.status?.toLowerCase() || 'sent',
+                status: normalizeMessageStatus(m.status),
                 timestamp: formatTime24(m.createdAt),
                 createdAt: m.createdAt,
                 isAI: m.senderType === 'bot' || m.senderType === 'ai',
@@ -1280,11 +1371,23 @@ export function ChatbotPage() {
                 mediaUrl: formatMediaUrl(meta?.localMediaUrl || meta?.mediaUrl || meta?.url),
               };
             });
-            setMessages(prev => {
-               if (skip <= 20) return mappedMsgs;
-               const existingIds = new Set(prev.map(p => p.id));
-               const newMsgs = mappedMsgs.filter(m => !existingIds.has(m.id));
-               return [...prev, ...newMsgs];
+            setMessages((prev) => {
+              if (skip <= 20) {
+                const pendingOrLocalFailed = prev.filter((p) => {
+                  if (!p.id.startsWith('temp-')) return false;
+                  if (p.status !== 'pending' && p.status !== 'failed') return false;
+                  return !mappedMsgs.some(
+                    (m) =>
+                      m.direction === 'out' &&
+                      m.text === p.text &&
+                      (p.messageType ? m.messageType === p.messageType : true),
+                  );
+                });
+                return [...mappedMsgs, ...pendingOrLocalFailed];
+              }
+              const existingIds = new Set(prev.map((p) => p.id));
+              const newMsgs = mappedMsgs.filter((m) => !existingIds.has(m.id));
+              return [...prev, ...newMsgs];
             });
           });
       }
@@ -1310,7 +1413,7 @@ export function ChatbotPage() {
                 text: raw.content || '',
                 timestamp: formatTime24(raw.createdAt || Date.now()),
                 createdAt: raw.createdAt || new Date().toISOString(),
-                status: 'delivered',
+                status: normalizeMessageStatus(raw.status),
                 isAI: isBot,
                 isFollowUp,
                 senderName: raw.senderType === 'agent' ? (raw.sender?.name || 'Admin') : undefined,
@@ -1318,7 +1421,12 @@ export function ChatbotPage() {
                 mediaUrl: formatMediaUrl(rawMeta?.localMediaUrl || rawMeta?.mediaUrl || rawMeta?.url),
               };
               setMessages((prev) => {
-                if (prev.some((p) => p.id === liveMsg.id)) return prev;
+                const existingIdx = prev.findIndex((p) => p.id === liveMsg.id);
+                if (existingIdx !== -1) {
+                  const next = [...prev];
+                  next[existingIdx] = { ...next[existingIdx], ...liveMsg };
+                  return next;
+                }
                 return [...prev, liveMsg];
               });
             }
@@ -1455,9 +1563,12 @@ export function ChatbotPage() {
               : c,
           ),
         );
+      } else {
+        toast.error("Gagal mengubah mode percakapan");
       }
     } catch (e) {
       console.error("Gagal toggle takeover", e);
+      toast.error("Gagal mengubah mode percakapan");
     } finally {
       setTakingOver(false);
     }
@@ -1499,6 +1610,73 @@ export function ChatbotPage() {
     }
   }
 
+  async function submitOutgoingRequest(
+    tempId: string,
+    url: string,
+    payloadBody: Record<string, any>,
+    fallbackErrorMessage: string,
+  ) {
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payloadBody),
+      });
+      const raw = await res.json().catch(() => null);
+      const data = raw?.data ?? raw;
+      const rawStatus = String(data?.status || data?.message?.status || "").toUpperCase();
+
+      if (
+        !res.ok ||
+        data?.success === false ||
+        rawStatus === "ERROR" ||
+        rawStatus === "FAILED"
+      ) {
+        const failedId = data?.messageId || data?.id || data?.message?.id;
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === tempId
+              ? { ...m, ...(failedId ? { id: failedId } : {}), status: "failed" }
+              : m,
+          ),
+        );
+        toast.error(
+          (typeof data?.message === "string" && data.message) || fallbackErrorMessage,
+        );
+        return;
+      }
+
+      const confirmed =
+        data?.message && typeof data.message === "object" ? data.message : data;
+      const confirmedId = confirmed?.id || data?.messageId || tempId;
+      const confirmedStatus = normalizeMessageStatus(
+        confirmed?.status || data?.status || "SENT",
+      );
+
+      setMessages((prev) => {
+        const alreadyHasConfirmed =
+          confirmedId !== tempId && prev.some((m) => m.id === confirmedId);
+        if (alreadyHasConfirmed) {
+          return prev
+            .filter((m) => m.id !== tempId)
+            .map((m) =>
+              m.id === confirmedId ? { ...m, status: confirmedStatus } : m,
+            );
+        }
+        return prev.map((m) =>
+          m.id === tempId
+            ? { ...m, id: confirmedId, status: confirmedStatus }
+            : m,
+        );
+      });
+    } catch {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === tempId ? { ...m, status: "failed" } : m)),
+      );
+      toast.error(fallbackErrorMessage);
+    }
+  }
+
   // Send a message (text and/or image)
   async function sendMessage(text: string) {
     const trimmed = text.trim();
@@ -1513,7 +1691,7 @@ export function ChatbotPage() {
         contactId: activeId,
         direction: "out",
         text: trimmed,
-        status: "sent",
+        status: "pending",
         timestamp: formatTime24(new Date()),
         createdAt: new Date().toISOString(),
         isAI: false,
@@ -1526,19 +1704,16 @@ export function ChatbotPage() {
       setImagePreview(null);
       setInput("");
 
-      try {
-        await fetch(`/api/v1/chats/${activeId}/send-image`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            base64: currentPreview.base64,
-            mimeType: currentPreview.mimeType,
-            caption: trimmed || undefined,
-          }),
-        });
-      } catch (e) {
-        console.error("Failed to send image", e);
-      }
+      await submitOutgoingRequest(
+        tempId,
+        `/api/v1/chats/${activeId}/send-image`,
+        {
+          base64: currentPreview.base64,
+          mimeType: currentPreview.mimeType,
+          caption: trimmed || undefined,
+        },
+        "Gagal mengirim gambar ke WhatsApp",
+      );
       return;
     }
 
@@ -1549,7 +1724,7 @@ export function ChatbotPage() {
       contactId: activeId,
       direction: "out",
       text: trimmed,
-      status: "sent",
+      status: "pending",
       timestamp: formatTime24(new Date()),
       createdAt: new Date().toISOString(),
       isAI: false,
@@ -1558,37 +1733,19 @@ export function ChatbotPage() {
     setMessages((prev) => [...prev, newMsg]);
     setInput("");
 
-    try {
-      const url = isHuman
-        ? `/api/v1/chats/${activeId}/send`
-        : `/api/v1/waha/instances/${sessionId}/send`;
-      const body = isHuman
-        ? JSON.stringify({ text: trimmed })
-        : JSON.stringify({ chatId: activeContact.phone, text: trimmed });
+    const url = isHuman
+      ? `/api/v1/chats/${activeId}/send`
+      : `/api/v1/waha/instances/${sessionId}/send`;
+    const payloadBody = isHuman
+      ? { text: trimmed }
+      : { chatId: activeContact.phone, text: trimmed };
 
-      await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body,
-      });
-    } catch (e) {
-      console.error("Failed to send message, simulating mock reply", e);
-      if (!isHuman) {
-        setTimeout(() => {
-          const botReply: ChatMessage = {
-            id: "reply-" + Date.now(),
-            contactId: activeId,
-            direction: "out",
-            text: "Terima kasih atas pesannya! Informasi ini telah dicatat oleh sistem AI dan segera ditindaklanjuti.",
-            status: "read",
-            timestamp: formatTime24(new Date()),
-            createdAt: new Date().toISOString(),
-            isAI: true,
-          };
-          setMessages((prev) => [...prev, botReply]);
-        }, 700);
-      }
-    }
+    await submitOutgoingRequest(
+      tempId,
+      url,
+      payloadBody,
+      "Gagal mengirim pesan ke WhatsApp",
+    );
   }
 
   // Trigger Real WAHA Send Test
@@ -1726,10 +1883,15 @@ export function ChatbotPage() {
           <span className="text-[11px] text-muted-foreground hidden lg:inline pr-1">
             <strong className="text-foreground">{contacts.length}</strong> kontak · <strong className="text-foreground">{messagesToday}</strong> pesan
           </span>
-          {isConnected && (
+          {isConnected ? (
             <span className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-0.5 rounded-full">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
               Online
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 text-[10px] font-medium text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 px-2 py-0.5 rounded-full">
+              <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
+              Offline
             </span>
           )}
           <button

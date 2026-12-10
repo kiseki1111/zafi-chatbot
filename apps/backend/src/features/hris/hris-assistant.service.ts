@@ -24,6 +24,7 @@ export interface HrisAssistantReply {
   reason?: string;
   userMessageId?: string;
   botMessageId?: string;
+  deferredBotPersist?: boolean;
   employee?: {
     nik: string;
     name: string;
@@ -200,6 +201,25 @@ export class HrisAssistantService {
     return { id, phone: this.canonicalPhone(phone) || phone, content: text };
   }
 
+  /** Catat dan pancarkan balasan otomatis bot Asisten setelah pengiriman WAHA berhasil. */
+  async recordBotReply(
+    tenantId: string,
+    phone: string,
+    reply: string,
+    source: 'whatsapp' | 'dashboard' = 'whatsapp',
+    toolCalls?: HrisAssistantToolCall[],
+  ) {
+    const id = await this.persistAndEmit(
+      tenantId,
+      phone,
+      'bot',
+      reply,
+      source,
+      toolCalls,
+    );
+    return { id, phone: this.canonicalPhone(phone) || phone, content: reply };
+  }
+
   /** Pancarkan status mengetik (typing) ke stream SSE dashboard. */
   emitTyping(tenantId: string, phone: string, isTyping: boolean): void {
     const canonical = this.canonicalPhone(phone) || phone;
@@ -308,7 +328,7 @@ export class HrisAssistantService {
     rawText: string,
     source: 'whatsapp' | 'dashboard' = 'whatsapp',
     media?: { messageType?: string; mediaUrl?: string | null },
-    options?: { skipUserPersist?: boolean },
+    options?: { skipUserPersist?: boolean; skipBotPersist?: boolean },
   ): Promise<HrisAssistantReply> {
     let text = (rawText || '').trim();
     if (!text && media?.mediaUrl) {
@@ -492,13 +512,16 @@ export class HrisAssistantService {
 
     if (!this.openai) {
       const reply = 'Maaf, layanan AI Asisten HRD sedang belum dikonfigurasi.';
-      const botMessageId = await this.persistAndEmit(tenantId, phone, 'bot', reply, source);
+      const botMessageId = options?.skipBotPersist
+        ? undefined
+        : await this.persistAndEmit(tenantId, phone, 'bot', reply, source);
       return {
         handled: true,
         reply,
         employee,
         userMessageId,
         botMessageId,
+        ...(options?.skipBotPersist ? { deferredBotPersist: true } : {}),
       };
     }
 
@@ -527,13 +550,16 @@ export class HrisAssistantService {
           `[HrisAssistant] Kuota harian tercapai tenant=${tenantId} used=${usedToday}/${dailyQuota}`,
         );
         const quotaReply = `Kuota harian Asisten HRD (${dailyQuota} balasan/hari) sudah habis. Silakan lanjutkan besok.`;
-        const botMessageId = await this.persistAndEmit(tenantId, phone, 'bot', quotaReply, source);
+        const botMessageId = options?.skipBotPersist
+          ? undefined
+          : await this.persistAndEmit(tenantId, phone, 'bot', quotaReply, source);
         return {
           handled: true,
           reply: quotaReply,
           employee,
           userMessageId,
           botMessageId,
+          ...(options?.skipBotPersist ? { deferredBotPersist: true } : {}),
         };
       }
     }
@@ -605,14 +631,16 @@ export class HrisAssistantService {
     } catch (err: any) {
       this.logger.error(`[HrisAssistant] Error AI/tool loop tenant=${tenantId}: ${err?.message || err}`);
       const errReply = 'Maaf, terjadi gangguan saat memproses permintaan Anda. Silakan coba lagi sebentar.';
-      const botMessageId = await this.persistAndEmit(
-        tenantId,
-        phone,
-        'bot',
-        errReply,
-        source,
-        toolCalls,
-      );
+      const botMessageId = options?.skipBotPersist
+        ? undefined
+        : await this.persistAndEmit(
+            tenantId,
+            phone,
+            'bot',
+            errReply,
+            source,
+            toolCalls,
+          );
       return {
         handled: true,
         reply: errReply,
@@ -621,6 +649,7 @@ export class HrisAssistantService {
         employee,
         userMessageId,
         botMessageId,
+        ...(options?.skipBotPersist ? { deferredBotPersist: true } : {}),
       };
     }
 
@@ -634,14 +663,16 @@ export class HrisAssistantService {
       { role: 'assistant', content: finalReply },
     ]);
 
-    const botMessageId = await this.persistAndEmit(
-      tenantId,
-      phone,
-      'bot',
-      finalReply,
-      source,
-      toolCalls,
-    );
+    const botMessageId = options?.skipBotPersist
+      ? undefined
+      : await this.persistAndEmit(
+          tenantId,
+          phone,
+          'bot',
+          finalReply,
+          source,
+          toolCalls,
+        );
 
     this.logger.log(
       `[HrisAssistant] Selesai tenant=${tenantId} nik=${employee.nik} tools=[${toolsUsed.join(',') || '-'}] replyLen=${finalReply.length} totalMs=${Date.now() - startedAt}`,
@@ -655,6 +686,7 @@ export class HrisAssistantService {
       employee,
       userMessageId,
       botMessageId,
+      ...(options?.skipBotPersist ? { deferredBotPersist: true } : {}),
     };
   }
 

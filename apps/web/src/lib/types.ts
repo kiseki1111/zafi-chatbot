@@ -89,7 +89,7 @@ export interface ResourceGroup {
 // ===== WhatsApp / Chatbot =====
 export type ChatSessionStatus = "connected" | "disconnected" | "connecting";
 export type MessageDirection = "in" | "out";
-export type MessageStatus = "sent" | "delivered" | "read" | "failed";
+export type MessageStatus = "pending" | "sent" | "delivered" | "read" | "failed";
 
 export interface ChatMessage {
   id: string;

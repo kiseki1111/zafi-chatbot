@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Header, Optional, Param, Patch, Post, Query, Req, Sse, UseGuards } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Header, Optional, Param, Patch, Post, Query, Req, Sse, UseGuards } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { EMPTY, Observable } from 'rxjs';
 import { PrismaService } from '../../core/prisma/prisma.service';
@@ -216,7 +216,6 @@ export class HrisController {
           where: {
             tenantId,
             instanceName: { startsWith: 'asisten-' },
-            status: 'WORKING',
           },
         })
       : null;
@@ -232,7 +231,20 @@ export class HrisController {
       throw new BadRequestException('Layanan WAHA tidak tersedia.');
     }
 
-    await wahaService.sendText(session.instanceName, `${cleanPhone}@c.us`, text);
+    const liveSession = await wahaService.getSession(session.instanceName);
+    if (String(liveSession?.status || '').toUpperCase() !== 'WORKING') {
+      throw new BadGatewayException(
+        'Sesi WhatsApp Asisten sedang Offline. Hubungkan ulang di Pengaturan sebelum mengirim pesan.',
+      );
+    }
+
+    try {
+      await wahaService.sendText(session.instanceName, `${cleanPhone}@c.us`, text);
+    } catch {
+      throw new BadGatewayException(
+        'Gagal mengirim pesan ke WhatsApp melalui WAHA. Pastikan sesi Asisten terhubung.',
+      );
+    }
     const saved = this.hrisAssistant
       ? await this.hrisAssistant.recordAdminMessage(tenantId, cleanPhone, text)
       : { id: `admin-${Date.now()}`, phone: cleanPhone, content: text };

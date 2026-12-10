@@ -762,10 +762,16 @@ export class WahaService implements OnApplicationBootstrap {
 
             const cleanPhone = (inst.phone || '').replace(/@(c\.us|s\.whatsapp\.net)$/i, '');
             const webhookSummary = await this.getLastWebhookSummary(inst.instanceName);
+            const liveStatus = !wahaReachable
+              ? 'OFFLINE'
+              : inst.status === 'WORKING'
+                ? 'STOPPED'
+                : inst.status || 'STOPPED';
             return {
               name: inst.instanceName,
               instanceName: inst.instanceName,
-              status: inst.status,
+              status: liveStatus,
+              wahaReachable,
               phone: cleanPhone,
               rawPhone: inst.phone,
               profileName: inst.profileName,
@@ -940,12 +946,13 @@ export class WahaService implements OnApplicationBootstrap {
         return db
           ? {
               name: db.instanceName,
-              status: db.status,
+              status: 'OFFLINE',
+              wahaReachable: false,
               me: { id: db.phone, pushName: db.profileName },
             }
-          : { name: sessionName, status: 'STOPPED' };
+          : { name: sessionName, status: 'OFFLINE', wahaReachable: false };
       } catch {
-        return { name: sessionName, status: 'STOPPED' };
+        return { name: sessionName, status: 'OFFLINE', wahaReachable: false };
       }
     }
   }
@@ -1228,38 +1235,14 @@ export class WahaService implements OnApplicationBootstrap {
         mimeType = contentType || 'image/jpeg';
       }
 
-      const payload: any = {
-        session: sessionName,
-        chatId: chatId,
-        file: {
-          mimetype: mimeType,
-          filename: 'property-image.jpg',
-          data: base64Data,
-        },
-      };
-
-      if (caption) {
-        payload.caption = caption;
-      }
-
-      const response = await axios.post(
-        `${this.baseUrl}/api/sendImage`,
-        payload,
-        { headers: this.getHeaders() },
+      return await this.postWahaImage(
+        sessionName,
+        chatId,
+        base64Data,
+        mimeType,
+        'property-image.jpg',
+        caption,
       );
-
-      await this.prisma.whatsappInstance
-        .update({
-          where: { instanceName: sessionName },
-          data: { messagesSent: { increment: 1 } },
-        })
-        .catch((e) =>
-          this.logger.warn(
-            `Failed to increment messagesSent for ${sessionName}`,
-          ),
-        );
-
-      return response.data;
     } catch (error) {
       this.logger.error(
         `Failed to send image (${this.formatSafeSendError(error)})`,
@@ -1276,6 +1259,88 @@ export class WahaService implements OnApplicationBootstrap {
           ),
         );
 
+      throw error;
+    }
+  }
+
+  private async postWahaImage(
+    sessionName: string,
+    chatId: string,
+    base64Data: string,
+    mimeType: string,
+    filename: string,
+    caption?: string,
+  ): Promise<any> {
+    const payload: any = {
+      session: sessionName,
+      chatId,
+      file: {
+        mimetype: mimeType,
+        filename,
+        data: base64Data,
+      },
+    };
+    if (caption) {
+      payload.caption = caption;
+    }
+
+    const response = await axios.post(
+      `${this.baseUrl}/api/sendImage`,
+      payload,
+      { headers: this.getHeaders(), timeout: 30000 },
+    );
+
+    await this.prisma.whatsappInstance
+      .update({
+        where: { instanceName: sessionName },
+        data: { messagesSent: { increment: 1 } },
+      })
+      .catch(() =>
+        this.logger.warn(
+          `Failed to increment messagesSent for ${sessionName}`,
+        ),
+      );
+
+    return response.data;
+  }
+
+  /** Kirim gambar base64 via WAHA dengan metric counter & error logging yang aman. */
+  async sendImageBase64(
+    sessionName: string,
+    chatId: string,
+    base64: string,
+    mimeType: string,
+    caption?: string,
+  ): Promise<any> {
+    if (!this.isAllowedDevTarget(chatId)) {
+      this.logger.warn(
+        `[WAHA DEV GUARD] Pengiriman gambar ke ${chatId} dialihkan ke simulasi karena dibatasi hanya ke nomor uji: ${process.env.WAHA_DEV_TEST_PHONE}`,
+      );
+      return { id: `mock-dev-img-${Date.now()}`, devGuarded: true };
+    }
+    try {
+      return await this.postWahaImage(
+        sessionName,
+        chatId,
+        base64,
+        mimeType,
+        'image.jpg',
+        caption,
+      );
+    } catch (error) {
+      this.logger.error(
+        `Failed to send base64 image (${this.formatSafeSendError(error)})`,
+      );
+      await this.prisma.whatsappInstance
+        .update({
+          where: { instanceName: sessionName },
+          data: { messagesFailed: { increment: 1 } },
+        })
+        .catch(() =>
+          this.logger.warn(
+            `Failed to increment messagesFailed for ${sessionName}`,
+          ),
+        );
       throw error;
     }
   }
