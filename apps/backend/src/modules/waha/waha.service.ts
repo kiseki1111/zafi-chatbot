@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
 import axios from 'axios';
 import { ConfigService } from '@nestjs/config';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../core/prisma/prisma.service';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -453,6 +454,8 @@ export class WahaService implements OnApplicationBootstrap {
    * Rekonsiliasi riwayat percakapan saat sesi CS baru menautkan nomor WhatsApp yang sama
    * dengan sesi CS non-aktif sebelumnya di TENANT YANG SAMA.
    * Tidak pernah menggabungkan data lintas-tenant atau sesi asisten-*.
+   * Seluruh pembacaan dan revalidasi target/sumber dilakukan di dalam transaksi Serializable
+   * dengan row-level lock bersyarat tenantId agar transfer tenant bersamaan selalu abort/aman.
    */
   async reconcileSameTenantHistory(
     targetInstanceName: string,
@@ -470,41 +473,86 @@ export class WahaService implements OnApplicationBootstrap {
       return { reconciled: 0, sourceInstances: [] };
     }
 
-    const targetInstance = await this.prisma.whatsappInstance
-      .findUnique({ where: { instanceName: targetInstanceName } })
-      .catch(() => null);
-    // Isolasi ketat: jangan pernah menggabungkan sesi tanpa tenantId
-    if (!targetInstance || !targetInstance.tenantId) {
-      return { reconciled: 0, sourceInstances: [] };
-    }
-
     const executeReconcile = async () => {
-      const siblings = await this.prisma.whatsappInstance
-        .findMany({
-          where: {
-            tenantId: targetInstance.tenantId,
-            instanceName: { not: targetInstance.instanceName },
-          },
-        })
-        .catch(() => []);
-
-      const matchingSources = siblings.filter(
-        (s: any) =>
-          s.tenantId === targetInstance.tenantId &&
-          !String(s.instanceName || '').toLowerCase().startsWith('asisten-') &&
-          s.status !== 'WORKING' &&
-          this.normalizePhoneDigits(s.phone) === normalizedPhone,
-      );
-
-      if (matchingSources.length === 0) {
-        return { reconciled: 0, sourceInstances: [] };
-      }
-
       const runInTx = async (tx: any) => {
+        // Baca & kunci target di dalam transaksi (tidak pernah memakai snapshot sebelum lock)
+        const targetInstance = await tx.whatsappInstance
+          .findUnique({ where: { instanceName: targetInstanceName } })
+          .catch(() => null);
+        // Isolasi ketat: jangan pernah menggabungkan sesi tanpa tenantId
+        if (!targetInstance || !targetInstance.tenantId) {
+          return { reconciled: 0, sourceInstances: [], tenantId: null as string | null };
+        }
+        const expectedTenantId: string = targetInstance.tenantId;
+
+        // Pada PostgreSQL, UPDATE bersyarat tenant_id mengakuisisi row lock sampai transaksi commit
+        // dan memicu rollback/serialization conflict bila tenantId target baru saja ditransfer.
+        if (tx.whatsappInstance?.updateMany) {
+          const lockedTarget = await tx.whatsappInstance.updateMany({
+            where: {
+              instanceName: targetInstance.instanceName,
+              tenantId: expectedTenantId,
+            },
+            data: { updatedAt: new Date() },
+          });
+          if (lockedTarget?.count !== 1) {
+            throw new Error(
+              `Abort reconcile: target tenantId changed for ${targetInstance.instanceName}`,
+            );
+          }
+        }
+
+        const siblings = await tx.whatsappInstance
+          .findMany({
+            where: {
+              tenantId: expectedTenantId,
+              instanceName: { not: targetInstance.instanceName },
+            },
+          })
+          .catch(() => []);
+
+        const matchingSources = siblings.filter(
+          (s: any) =>
+            s.tenantId === expectedTenantId &&
+            !String(s.instanceName || '').toLowerCase().startsWith('asisten-') &&
+            s.status !== 'WORKING' &&
+            this.normalizePhoneDigits(s.phone) === normalizedPhone,
+        );
+
+        if (matchingSources.length === 0) {
+          return { reconciled: 0, sourceInstances: [], tenantId: expectedTenantId };
+        }
+
         let totalMoved = 0;
         const sourceInstances: string[] = [];
 
         for (const source of matchingSources) {
+          // Kunci & revalidasi setiap sumber masih berada pada tenantId yang sama
+          if (tx.whatsappInstance?.updateMany) {
+            const lockedSource = await tx.whatsappInstance.updateMany({
+              where: {
+                instanceName: source.instanceName,
+                tenantId: expectedTenantId,
+              },
+              data: { updatedAt: new Date() },
+            });
+            if (lockedSource?.count !== 1) {
+              throw new Error(
+                `Abort reconcile: source tenantId changed for ${source.instanceName}`,
+              );
+            }
+          }
+
+          // Revalidasi target tepat sebelum memindahkan percakapan
+          const verifiedTarget = await tx.whatsappInstance
+            .findUnique({ where: { instanceName: targetInstance.instanceName } })
+            .catch(() => null);
+          if (!verifiedTarget || verifiedTarget.tenantId !== expectedTenantId) {
+            throw new Error(
+              `Abort reconcile: target tenantId changed before move for ${targetInstance.instanceName}`,
+            );
+          }
+
           const sourceConvs = await tx.conversation.findMany({
             where: { instanceName: source.instanceName },
           });
@@ -598,24 +646,29 @@ export class WahaService implements OnApplicationBootstrap {
           }
         }
 
-        return { reconciled: totalMoved, sourceInstances };
+        return { reconciled: totalMoved, sourceInstances, tenantId: expectedTenantId };
       };
 
-      const result =
+      const txResult =
         typeof (this.prisma as any).$transaction === 'function'
-          ? await (this.prisma as any).$transaction(runInTx)
+          ? await (this.prisma as any).$transaction(runInTx, {
+              isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+            })
           : await runInTx(this.prisma);
 
-      if (result.reconciled > 0) {
+      if (txResult.reconciled > 0) {
         this.logger.log(
-          `[WAHA Reconcile] Memindahkan ${result.reconciled} percakapan ke sesi ${targetInstance.instanceName} dari [${result.sourceInstances.join(', ')}] (tenant=${targetInstance.tenantId})`,
+          `[WAHA Reconcile] Memindahkan ${txResult.reconciled} percakapan ke sesi ${targetInstanceName} dari [${txResult.sourceInstances.join(', ')}] (tenant=${txResult.tenantId})`,
         );
       }
-      return result;
+      return {
+        reconciled: txResult.reconciled,
+        sourceInstances: txResult.sourceInstances,
+      };
     };
 
-    // Serialisasi rekonsiliasi per-tenant agar panggilan webhook & polling yang tumpang tindih tidak bertabrakan
-    const lockKey = targetInstance.tenantId;
+    // Serialisasi in-process per targetInstanceName agar pembacaan/validasi selalu terjadi di dalam lock & transaksi
+    const lockKey = targetInstanceName;
     const prev = this.reconcileChains.get(lockKey) || Promise.resolve();
     const current = prev.catch(() => undefined).then(() => executeReconcile());
     this.reconcileChains.set(lockKey, current);

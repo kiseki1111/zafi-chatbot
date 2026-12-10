@@ -151,6 +151,9 @@ describe('WA Connection Hardening E2E (History, Disconnect/Delete, Webhook Auth,
         if (where?.instanceName && typeof where.instanceName === 'string' && inst.instanceName !== where.instanceName) {
           continue;
         }
+        if (where?.tenantId !== undefined && inst.tenantId !== where.tenantId) {
+          continue;
+        }
         if (where?.instanceName?.notIn && where.instanceName.notIn.includes(inst.instanceName)) {
           continue;
         }
