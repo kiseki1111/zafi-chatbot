@@ -558,7 +558,7 @@ export class HrisAssistantService {
 
     if (!this.openai) {
       const reply = 'Maaf, layanan AI Asisten HRD sedang belum dikonfigurasi.';
-      let botPersist: { id: string } | undefined;
+      let botPersist: { id?: string } | undefined;
       if (options?.skipBotPersist) {
         saveDeferredUserTurn();
       } else {
@@ -601,7 +601,7 @@ export class HrisAssistantService {
           `[HrisAssistant] Kuota harian tercapai tenant=${tenantId} used=${usedToday}/${dailyQuota}`,
         );
         const quotaReply = `Kuota harian Asisten HRD (${dailyQuota} balasan/hari) sudah habis. Silakan lanjutkan besok.`;
-        let botPersist: { id: string } | undefined;
+        let botPersist: { id?: string } | undefined;
         if (options?.skipBotPersist) {
           saveDeferredUserTurn();
         } else {
@@ -687,7 +687,7 @@ export class HrisAssistantService {
     } catch (err: any) {
       this.logger.error(`[HrisAssistant] Error AI/tool loop tenant=${tenantId}: ${err?.message || err}`);
       const errReply = 'Maaf, terjadi gangguan saat memproses permintaan Anda. Silakan coba lagi sebentar.';
-      let botPersist: { id: string } | undefined;
+      let botPersist: { id?: string } | undefined;
       if (options?.skipBotPersist) {
         saveDeferredUserTurn();
       } else {

@@ -286,8 +286,8 @@ export class HrisController {
     return {
       sent: true,
       sentViaWaha: true,
-      statusPersisted: true,
       ...saved,
+      statusPersisted: true,
     };
   }
 

@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { toast } from "sonner";
 import {
@@ -24,6 +25,7 @@ import {
   ShieldCheck,
   CheckCircle2,
   SlidersHorizontal,
+  AlertTriangle,
 } from "lucide-react";
 
 export interface PlanTier {
@@ -218,31 +220,52 @@ const TIER_HEADER_STYLES: Record<string, { bg: string; text: string; border: str
   },
 };
 
+function unwrapPayload(json: any) {
+  return json && typeof json === "object" && "data" in json ? json.data : json;
+}
+
+function mergeWithOfficialPlans(rawPlans: any[]): PlanTier[] {
+  return OFFICIAL_DEFAULT_PLANS.map((def) => {
+    const found = rawPlans.find((v: any) => v?.key === def.key);
+    return found ? { ...def, ...found } : def;
+  });
+}
+
 export function PricingPlansPage() {
-  const [plans, setPlans] = useState<PlanTier[]>(OFFICIAL_DEFAULT_PLANS);
+  const [plans, setPlans] = useState<PlanTier[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [isUnsetConfig, setIsUnsetConfig] = useState(false);
   const [viewMode, setViewMode] = useState<"table" | "cards">("table");
   const [editingPlan, setEditingPlan] = useState<PlanTier | null>(null);
   const [saving, setSaving] = useState(false);
 
   const fetchPlans = async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const res = await fetch("/api/v1/platform/config/pricing");
-      const json = await res.json();
-      const val = json?.data || json;
-      if (Array.isArray(val) && val.length > 0) {
-        // Merge with official structure to guarantee all fields exist
-        const merged = OFFICIAL_DEFAULT_PLANS.map((def) => {
-          const found = val.find((v: any) => v.key === def.key);
-          return found ? { ...def, ...found } : def;
-        });
-        setPlans(merged);
-      } else {
-        setPlans(OFFICIAL_DEFAULT_PLANS);
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(json?.message || `Gagal memuat konfigurasi paket (HTTP ${res.status})`);
       }
-    } catch {
-      setPlans(OFFICIAL_DEFAULT_PLANS);
+
+      const val = unwrapPayload(json);
+      if (val === null || val === undefined || (Array.isArray(val) && val.length === 0)) {
+        setIsUnsetConfig(true);
+        setPlans(OFFICIAL_DEFAULT_PLANS);
+      } else if (Array.isArray(val)) {
+        setIsUnsetConfig(false);
+        setPlans(mergeWithOfficialPlans(val));
+      } else {
+        throw new Error("Format konfigurasi paket dari server tidak valid");
+      }
+    } catch (err: any) {
+      const msg = err?.message || "Gagal memuat konfigurasi paket dari server";
+      setPlans([]);
+      setIsUnsetConfig(false);
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
@@ -254,38 +277,65 @@ export function PricingPlansPage() {
 
   const handleSavePlan = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingPlan) return;
+    if (!editingPlan || loadError || plans.length === 0) return;
     setSaving(true);
     try {
       const updated = plans.map((p) => (p.key === editingPlan.key ? editingPlan : p));
-      await fetch("/api/v1/platform/config/pricing", {
+      const res = await fetch("/api/v1/platform/config/pricing", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ value: updated }),
       });
-      setPlans(updated);
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(json?.message || `Gagal menyimpan perubahan paket (HTTP ${res.status})`);
+      }
+
+      const savedPayload = unwrapPayload(json);
+      const confirmedPlans = Array.isArray(savedPayload?.value)
+        ? savedPayload.value
+        : Array.isArray(savedPayload)
+          ? savedPayload
+          : updated;
+      setPlans(mergeWithOfficialPlans(confirmedPlans));
+      setIsUnsetConfig(false);
       toast.success(`Paket ${editingPlan.name} berhasil diperbarui`);
       setEditingPlan(null);
-    } catch {
-      toast.error("Gagal menyimpan perubahan paket");
+    } catch (err: any) {
+      toast.error(err?.message || "Gagal menyimpan perubahan paket");
+      await fetchPlans();
     } finally {
       setSaving(false);
     }
   };
 
   const handleResetToOfficialDefaults = async () => {
+    if (loadError) return;
     if (!confirm("Kembalikan paket & harga ke skema standar resmi?")) return;
     setSaving(true);
     try {
-      await fetch("/api/v1/platform/config/pricing", {
+      const res = await fetch("/api/v1/platform/config/pricing", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ value: OFFICIAL_DEFAULT_PLANS }),
       });
-      setPlans(OFFICIAL_DEFAULT_PLANS);
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(json?.message || `Gagal mereset skema paket (HTTP ${res.status})`);
+      }
+
+      const savedPayload = unwrapPayload(json);
+      const confirmedPlans = Array.isArray(savedPayload?.value)
+        ? savedPayload.value
+        : Array.isArray(savedPayload)
+          ? savedPayload
+          : OFFICIAL_DEFAULT_PLANS;
+      setPlans(mergeWithOfficialPlans(confirmedPlans));
+      setIsUnsetConfig(false);
       toast.success("Skema paket berhasil dikembalikan ke standar resmi");
-    } catch {
-      toast.error("Gagal mereset skema paket");
+    } catch (err: any) {
+      toast.error(err?.message || "Gagal mereset skema paket");
+      await fetchPlans();
     } finally {
       setSaving(false);
     }
@@ -335,14 +385,15 @@ export function PricingPlansPage() {
             </button>
           </div>
 
-          <Button onClick={fetchPlans} variant="outline" size="sm" className="h-8 text-xs gap-1.5">
-            <RefreshCw className="h-3.5 w-3.5" /> Refresh
+          <Button onClick={fetchPlans} variant="outline" size="sm" className="h-8 text-xs gap-1.5" disabled={loading || saving}>
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} /> Refresh
           </Button>
 
           <Button
             onClick={handleResetToOfficialDefaults}
             variant="ghost"
             size="sm"
+            disabled={loading || saving || !!loadError}
             className="h-8 text-xs gap-1.5 text-muted-foreground hover:text-foreground"
             title="Kembalikan ke standar resmi"
           >
@@ -351,8 +402,37 @@ export function PricingPlansPage() {
         </div>
       </div>
 
-      {/* TABLE VIEW (Matrix matching the provided image) */}
-      {viewMode === "table" ? (
+      {!loading && !loadError && isUnsetConfig && (
+        <div className="p-3.5 rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 flex items-start gap-2.5 text-xs">
+          <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-bold">Konfigurasi Paket Belum Tersimpan di Server</p>
+            <p className="opacity-90">
+              Menampilkan skema standar resmi sebagai templat awal. Edit paket atau klik Reset Default untuk menyimpannya ke database.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {loading && plans.length === 0 ? (
+        <Card className="p-5 space-y-3">
+          <Skeleton className="h-8 w-48" />
+          <Skeleton className="h-64 w-full" />
+        </Card>
+      ) : loadError ? (
+        <Card className="p-8 border-rose-300 bg-rose-50/50 dark:bg-rose-950/20 text-center space-y-3">
+          <AlertTriangle className="h-8 w-8 text-rose-600 mx-auto" />
+          <div className="space-y-1">
+            <p className="text-sm font-bold text-rose-800 dark:text-rose-200">
+              Gagal Memuat Konfigurasi Paket &amp; Harga
+            </p>
+            <p className="text-xs text-rose-700 dark:text-rose-300">{loadError}</p>
+          </div>
+          <Button onClick={fetchPlans} variant="outline" size="sm" className="h-8 text-xs gap-1.5 border-rose-300">
+            <RefreshCw className="h-3.5 w-3.5" /> Coba Lagi
+          </Button>
+        </Card>
+      ) : viewMode === "table" ? (
         <Card className="overflow-hidden border shadow-xs">
           <div className="overflow-x-auto">
             <table className="w-full text-xs border-collapse">

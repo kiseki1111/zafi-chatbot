@@ -15,7 +15,6 @@ interface AuthState {
   login: (email: string, password: string) => Promise<{ ok: boolean; message?: string }>;
   loginAs: (role: Role) => void;
   loginAsPreset: (preset: "superadmin" | "zafi" | "bus") => void;
-  loginAsTenant: (user: User) => void;
 
   register: (data: { name: string; email: string; phone: string; password: string }) => Promise<{ ok: boolean; message?: string }>;
   updateUser: (data: Partial<User>) => void;
@@ -123,10 +122,6 @@ export const useAuthStore = create<AuthState>()(
           };
         }
         set({ user, isAuthenticated: true, isDemoSession: true });
-      },
-
-      loginAsTenant: (tenantUser: User) => {
-        set({ user: tenantUser, isAuthenticated: true, authView: "login" });
       },
 
       register: async () => {

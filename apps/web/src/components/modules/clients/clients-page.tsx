@@ -34,7 +34,8 @@ import {
   Mail,
   Phone,
   Trash2,
-  LogIn,
+  Eye,
+  Lock,
   UserPlus,
   ArrowLeft,
   ArrowRight,
@@ -52,8 +53,7 @@ import {
   Package,
 } from "lucide-react";
 import { toast } from "sonner";
-import { useAuthStore } from "@/lib/auth-store";
-import { useAppStore } from "@/lib/app-store";
+import { menuForRole, ROLE_LABELS } from "@/lib/rbac";
 
 // Daftar semua modul yang dapat diaktifkan per klien / akun
 const AVAILABLE_MODULES = [
@@ -205,10 +205,227 @@ export const DEFAULT_TOPUP_CATALOG = [
   { key: "ADDON_PROJECT", category: "addon", name: "Setup Proyek Tambahan", projects: 1, price: 500000, desc: "+1 slot proyek siteplan" },
 ];
 
+function TenantReadOnlyPreviewDialog({
+  previewTarget,
+  onClose,
+}: {
+  previewTarget: { client: any; user: any | null } | null;
+  onClose: () => void;
+}) {
+  if (!previewTarget) return null;
+
+  const { client, user } = previewTarget;
+  const meta = (client?.metadata as any) || {};
+  const enabledMenus: string[] = Array.isArray(meta.enabledMenus)
+    ? meta.enabledMenus
+    : ["chatbot", "products", "knowledge", "crm", "followup", "overview", "settings"];
+  const userMenus: string[] = user
+    ? Array.isArray(user.allowedMenus)
+      ? user.allowedMenus
+      : Array.isArray(meta?.userMenus?.[user.id])
+        ? meta.userMenus[user.id]
+        : enabledMenus
+    : enabledMenus;
+  const previewRole = String(user?.role || "manager").toLowerCase();
+  const visibleSidebarMenus = menuForRole(previewRole, userMenus, {
+    email: user?.email,
+    name: user?.name,
+    tenantId: client?.id,
+  });
+  const waInstances: any[] = Array.isArray(client?.whatsappInstances) ? client.whatsappInstances : [];
+  const quota = client?.quota || {};
+
+  return (
+    <Dialog open={Boolean(previewTarget)} onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="max-w-3xl max-h-[85vh] overflow-y-auto">
+        <DialogHeader>
+          <div className="flex flex-wrap items-center gap-2">
+            <DialogTitle className="flex items-center gap-2">
+              <Eye className="h-5 w-5 text-emerald-600" />
+              Pratinjau Tenant: {client?.name}
+            </DialogTitle>
+            <Badge
+              variant="outline"
+              className="text-[10px] font-bold uppercase bg-amber-50 text-amber-800 border-amber-300 dark:bg-amber-950/50 dark:text-amber-200 gap-1"
+            >
+              <Lock className="h-3 w-3" /> Read-Only Preview
+            </Badge>
+          </div>
+          <DialogDescription className="text-xs">
+            Tampilan pratinjau aman dari metadata yang tersedia untuk Superadmin tanpa mengubah sesi login.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-4 text-xs">
+          {/* Explicit Read-Only Notice */}
+          <div className="p-3 rounded-xl border border-amber-300 bg-amber-50/80 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+            <Lock className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <p className="font-bold">Mode Pratinjau Read-Only (Sesi Superadmin Tetap Aktif)</p>
+              <p className="opacity-90 leading-relaxed">
+                Akun dan sesi Superadmin Anda tidak berubah. Mutasi data tenant, impersonasi auth, dan operasi tingkat pelanggan dinonaktifkan di pratinjau ini.
+              </p>
+            </div>
+          </div>
+
+          {/* Identity & Previewed Account */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <Card className="p-3.5 space-y-2 bg-muted/20">
+              <p className="font-bold text-foreground flex items-center gap-1.5">
+                <Building2 className="h-4 w-4 text-emerald-600" /> Identitas Perusahaan
+              </p>
+              <div className="space-y-1 text-muted-foreground">
+                <div className="flex justify-between gap-2">
+                  <span>Nama:</span>
+                  <span className="font-semibold text-foreground">{client?.name}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span>Kategori:</span>
+                  <span className="capitalize font-semibold text-foreground">{client?.category || "general"}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span>Tenant ID:</span>
+                  <span className="font-mono text-[11px] text-foreground">{client?.id}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span>No. WA Bisnis:</span>
+                  <span className="font-mono text-foreground">{client?.phone || "-"}</span>
+                </div>
+              </div>
+            </Card>
+
+            <Card className="p-3.5 space-y-2 bg-muted/20">
+              <p className="font-bold text-foreground flex items-center gap-1.5">
+                <Users className="h-4 w-4 text-blue-600" /> Akun yang Dipratinjau
+              </p>
+              {user ? (
+                <div className="space-y-1 text-muted-foreground">
+                  <div className="flex justify-between gap-2">
+                    <span>Nama:</span>
+                    <span className="font-semibold text-foreground">{user.name || "-"}</span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span>Email:</span>
+                    <span className="font-mono text-foreground">{user.email}</span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span>Peran:</span>
+                    <span className="font-semibold text-foreground">
+                      {ROLE_LABELS[previewRole] || user.role || "manager"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span>Status:</span>
+                    <Badge variant="outline" className="text-[10px]">
+                      {user.isActive !== false ? "Aktif" : "Nonaktif"}
+                    </Badge>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-muted-foreground">
+                  Belum ada akun staf terdaftar pada tenant ini; pratinjau menampilkan konfigurasi dasar tenant.
+                </p>
+              )}
+            </Card>
+          </div>
+
+          {/* Quota & Usage Snapshot */}
+          <Card className="p-3.5 space-y-2.5">
+            <p className="font-bold text-foreground flex items-center gap-1.5">
+              <Sparkles className="h-4 w-4 text-emerald-600" /> Ringkasan Paket &amp; Kuota (Read-Only)
+            </p>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <div className="p-2.5 rounded-lg border bg-muted/20">
+                <span className="text-[10px] text-muted-foreground block">Paket</span>
+                <span className="font-bold text-foreground">
+                  {quota.plan ? quota.planName || quota.plan : "Tanpa Paket"}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-lg border bg-muted/20">
+                <span className="text-[10px] text-muted-foreground block">MAU</span>
+                <span className="font-mono font-bold text-foreground">
+                  {(quota.mauUsed ?? 0).toLocaleString("id-ID")} / {(quota.maxMau ?? 0).toLocaleString("id-ID")}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-lg border bg-muted/20">
+                <span className="text-[10px] text-muted-foreground block">Respons AI</span>
+                <span className="font-mono font-bold text-foreground">
+                  {(quota.aiResponsesUsed ?? 0).toLocaleString("id-ID")} / {(quota.maxAiResponses ?? 0).toLocaleString("id-ID")}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-lg border bg-muted/20">
+                <span className="text-[10px] text-muted-foreground block">Entitas Tersimpan</span>
+                <span className="font-mono font-bold text-foreground">
+                  {(client?._count?.products ?? 0)} produk · {(client?._count?.knowledgeBases ?? 0)} KB
+                </span>
+              </div>
+            </div>
+          </Card>
+
+          {/* Visible Menus Preview */}
+          <Card className="p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <p className="font-bold text-foreground flex items-center gap-1.5">
+                <Shield className="h-4 w-4 text-indigo-600" /> Menu Sidebar yang Terlihat untuk Akun Ini
+              </p>
+              <Badge variant="secondary" className="text-[10px]">
+                {visibleSidebarMenus.length} menu
+              </Badge>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {visibleSidebarMenus.map((m) => (
+                <Badge key={m.key} variant="outline" className="text-[11px] bg-emerald-50/60 dark:bg-emerald-950/30 border-emerald-300 text-emerald-800 dark:text-emerald-200">
+                  {m.label}
+                </Badge>
+              ))}
+            </div>
+          </Card>
+
+          {/* Bot & WhatsApp Read-Only Summary */}
+          <Card className="p-3.5 space-y-2.5">
+            <p className="font-bold text-foreground flex items-center gap-1.5">
+              <Bot className="h-4 w-4 text-blue-600" /> Konfigurasi Asisten &amp; Sesi WhatsApp (Read-Only)
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-muted-foreground">
+              <div>
+                <span className="text-[10px] block">Nama Agen Bot:</span>
+                <span className="font-semibold text-foreground">{client?.agentName || "Asisten AI"}</span>
+              </div>
+              <div>
+                <span className="text-[10px] block">Tone &amp; Karakter:</span>
+                <span className="font-semibold text-foreground">{client?.agentTone || "-"}</span>
+              </div>
+            </div>
+            {waInstances.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {waInstances.map((inst: any, idx: number) => (
+                  <Badge key={inst.id || inst.instanceName || idx} variant="outline" className="font-mono text-[10px]">
+                    {inst.instanceName}{inst.status ? ` (${inst.status})` : ""}
+                  </Badge>
+                ))}
+              </div>
+            )}
+            {client?.systemPrompt && (
+              <pre className="p-2.5 rounded-lg bg-muted/40 border text-[11px] font-mono whitespace-pre-wrap max-h-36 overflow-y-auto text-muted-foreground">
+                {client.systemPrompt}
+              </pre>
+            )}
+          </Card>
+        </div>
+
+        <DialogFooter>
+          <Button variant="outline" size="sm" onClick={onClose}>
+            Tutup Pratinjau
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function ClientsPage() {
-  const { loginAsTenant } = useAuthStore();
-  const { setView } = useAppStore();
   const [clients, setClients] = useState<any[]>([]);
+  const [previewTarget, setPreviewTarget] = useState<{ client: any; user: any | null } | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [search, setSearch] = useState("");
 
@@ -698,21 +915,14 @@ export function ClientsPage() {
     });
   };
 
-  // Handler: Masuk / Impersonate Langsung sebagai Pengguna Tertentu
-  const handleImpersonateUser = (client: any, user: any) => {
-    const tenantUser: any = {
-      id: user.id,
-      name: user.name || client.name,
-      email: user.email,
-      role: user.role || "manager",
-      status: user.isActive !== false ? "active" : "inactive",
-      createdAt: user.createdAt || "2025-01-01",
-      lastLogin: new Date().toISOString().slice(0, 16).replace("T", " "),
-      tenantId: client.id,
-    };
-    loginAsTenant(tenantUser);
-    toast.success(`Masuk sebagai ${user.name} (${user.role}) - ${client.name}`);
-    setView("overview");
+  // Handler: Buka Pratinjau Read-Only Akun Tenant (tanpa loginAsTenant / mutasi sesi auth)
+  const handleOpenPreview = (client: any, user?: any) => {
+    const fallbackUser =
+      user ||
+      client?.users?.find((u: any) => u.role === "manager") ||
+      client?.users?.[0] ||
+      null;
+    setPreviewTarget({ client, user: fallbackUser });
   };
 
   const filteredClients = clients.filter((c) => {
@@ -750,13 +960,14 @@ export function ClientsPage() {
           <div className="flex flex-wrap items-center gap-2">
             <Button
               size="sm"
-              className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs gap-1.5 shadow-sm font-semibold"
+              variant="outline"
+              className="border-emerald-600/40 text-emerald-700 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-xs gap-1.5 shadow-sm font-semibold"
               onClick={() => {
                 const manager = usersList.find((u: any) => u.role === "manager") || usersList[0];
-                if (manager) handleImpersonateUser(selectedClient, manager);
+                handleOpenPreview(selectedClient, manager);
               }}
             >
-              <LogIn className="h-3.5 w-3.5" /> Akses Sebagai Tenant
+              <Eye className="h-3.5 w-3.5" /> Pratinjau Read-Only
             </Button>
             <Button
               size="sm"
@@ -1020,10 +1231,10 @@ export function ClientsPage() {
                                 variant="ghost"
                                 size="sm"
                                 className="h-8 text-xs text-emerald-700 hover:text-emerald-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
-                                onClick={() => handleImpersonateUser(selectedClient, u)}
-                                title="Login langsung sebagai akun ini"
+                                onClick={() => handleOpenPreview(selectedClient, u)}
+                                title="Pratinjau hak akses & tampilan akun ini (read-only)"
                               >
-                                <LogIn className="h-3.5 w-3.5 mr-1" /> Masuk
+                                <Eye className="h-3.5 w-3.5 mr-1" /> Pratinjau
                               </Button>
                               <Button
                                 variant="ghost"
@@ -2123,6 +2334,11 @@ export function ClientsPage() {
           confirmLabel="Ya, Hapus"
           onConfirm={deleteConfirmState.onConfirm}
         />
+
+        <TenantReadOnlyPreviewDialog
+          previewTarget={previewTarget}
+          onClose={() => setPreviewTarget(null)}
+        />
       </div>
     );
   }
@@ -2247,10 +2463,10 @@ export function ClientsPage() {
                       className="text-xs h-8 text-emerald-700 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border-emerald-600/30 gap-1 font-medium"
                       onClick={() => {
                         const m = client.users?.find((u: any) => u.role === "manager") || client.users?.[0];
-                        if (m) handleImpersonateUser(client, m);
+                        handleOpenPreview(client, m);
                       }}
                     >
-                      <LogIn className="h-3.5 w-3.5" /> Akses Sebagai Tenant
+                      <Eye className="h-3.5 w-3.5" /> Pratinjau
                     </Button>
                     <Button
                       size="sm"
@@ -2457,6 +2673,11 @@ export function ClientsPage() {
         description={deleteConfirmState.description}
         confirmLabel="Ya, Hapus"
         onConfirm={deleteConfirmState.onConfirm}
+      />
+
+      <TenantReadOnlyPreviewDialog
+        previewTarget={previewTarget}
+        onClose={() => setPreviewTarget(null)}
       />
     </div>
   );

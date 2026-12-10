@@ -1,11 +1,15 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../core/prisma/prisma.service';
 import { AgentSharedService } from '../../core/agent-shared/agent-shared.service';
+
+const QUOTA_OVERVIEW_CONCURRENCY = 4;
 
 // Ponytail: Satu model generik key-value PlatformConfig untuk pricing & ai_config.
 // Upgrade ke model terpisah kalau butuh query relasional / audit per-field.
 @Injectable()
 export class PlatformService {
+  private readonly logger = new Logger(PlatformService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly agentSharedService: AgentSharedService,
@@ -20,9 +24,9 @@ export class PlatformService {
   }
 
   async getConfig(key: string) {
-    const row = await this.prisma.platformConfig
-      .findUnique({ where: { key } })
-      .catch(() => null);
+    const row = await this.prisma.platformConfig.findUnique({
+      where: { key },
+    });
     return row?.value ?? null;
   }
 
@@ -73,6 +77,99 @@ export class PlatformService {
     };
   }
 
+  private async buildTenantQuotaOverview(t: {
+    id: string;
+    name: string;
+    metadata: any;
+    _count: { whatsappInstances: number };
+  }) {
+    const meta = (t.metadata as any) || {};
+    const maxMau = meta.maxMau ?? 0;
+    const maxAi = meta.maxAiResponses ?? 0;
+
+    // Jalankan kedua query metrik per tenant agar satu kegagalan tidak menutup metrik lainnya
+    // dan tidak pernah disulap menjadi angka 0 palsu.
+    const [mauResult, aiResult] = await Promise.allSettled([
+      this.prisma.contact.count({
+        where: {
+          conversations: {
+            some: {
+              whatsappInstance: { tenantId: t.id },
+            },
+          },
+        },
+      }),
+      this.prisma.message.count({
+        where: {
+          senderType: 'bot',
+          conversation: {
+            whatsappInstance: { tenantId: t.id },
+          },
+        },
+      }),
+    ]);
+
+    const mauError = mauResult.status === 'rejected';
+    const aiError = aiResult.status === 'rejected';
+
+    if (mauError) {
+      this.logger.error(
+        `Gagal menghitung MAU tenant=${t.id}: ${mauResult.reason?.message || mauResult.reason}`,
+      );
+    }
+    if (aiError) {
+      this.logger.error(
+        `Gagal menghitung AI response tenant=${t.id}: ${aiResult.reason?.message || aiResult.reason}`,
+      );
+    }
+
+    const mauUsed = mauError ? null : mauResult.value;
+    const aiUsed = aiError ? null : aiResult.value;
+    const mauPercent =
+      mauUsed === null ? null : maxMau ? Math.round((mauUsed / maxMau) * 100) : 0;
+    const aiPercent =
+      aiUsed === null ? null : maxAi ? Math.round((aiUsed / maxAi) * 100) : 0;
+
+    const storedTokens = Number(meta.totalTokensUsed);
+    const hasStoredTokens =
+      meta.totalTokensUsed !== undefined &&
+      meta.totalTokensUsed !== null &&
+      Number.isFinite(storedTokens) &&
+      storedTokens > 0;
+    const tokensUsed = hasStoredTokens
+      ? storedTokens
+      : aiUsed !== null
+        ? Math.round(aiUsed * 1700)
+        : null;
+    const estimatedCostIdr =
+      tokensUsed !== null ? Math.round((tokensUsed / 1000) * 2.56) : null;
+
+    return {
+      id: t.id,
+      name: t.name,
+      plan: meta.plan ?? null,
+      planName: meta.planName ?? (meta.plan ? meta.plan : 'Belum Ada Paket'),
+      maxMau,
+      maxAiResponses: maxAi,
+      mauUsed,
+      aiUsed,
+      mauPercent,
+      aiPercent,
+      mauError,
+      aiError,
+      usageUnavailable: mauError || aiError,
+      usageStatus:
+        mauError && aiError
+          ? 'unavailable'
+          : mauError || aiError
+            ? 'partial'
+            : 'ok',
+      tokensUsed,
+      estimatedCostIdr,
+      instances: t._count.whatsappInstances,
+    };
+  }
+
   async getQuotaOverview() {
     // Semua klien + berapa sisa kuota MAU/AI
     const tenants = await this.prisma.tenant.findMany({
@@ -85,59 +182,27 @@ export class PlatformService {
       },
     });
 
-    return Promise.all(
-      tenants.map(async (t) => {
-        const meta = (t.metadata as any) || {};
-        const maxMau = meta.maxMau ?? 0;
-        const maxAi = meta.maxAiResponses ?? 0;
+    if (tenants.length === 0) {
+      return [];
+    }
 
-        // MAU ~= jumlah kontak unik yang pernah berchat pada instance milik tenant ini
-        const mauUsed = await this.prisma.contact
-          .count({
-            where: {
-              conversations: {
-                some: {
-                  whatsappInstance: { tenantId: t.id },
-                },
-              },
-            },
-          })
-          .catch(() => 0);
+    const results = new Array<
+      Awaited<ReturnType<PlatformService['buildTenantQuotaOverview']>>
+    >(tenants.length);
+    let nextIndex = 0;
+    const workerCount = Math.min(QUOTA_OVERVIEW_CONCURRENCY, tenants.length);
 
-        // AI response ~= jumlah message dari bot pada chat tenant ini
-        const aiUsed = await this.prisma.message
-          .count({
-            where: {
-              senderType: 'bot',
-              conversation: {
-                whatsappInstance: { tenantId: t.id },
-              },
-            },
-          })
-          .catch(() => 0);
+    const runWorker = async () => {
+      while (nextIndex < tenants.length) {
+        const currentIndex = nextIndex++;
+        results[currentIndex] = await this.buildTenantQuotaOverview(
+          tenants[currentIndex],
+        );
+      }
+    };
 
-        return {
-          id: t.id,
-          name: t.name,
-          plan: meta.plan ?? null,
-          planName:
-            meta.planName ?? (meta.plan ? meta.plan : 'Belum Ada Paket'),
-          maxMau,
-          maxAiResponses: maxAi,
-          mauUsed,
-          aiUsed,
-          mauPercent: maxMau ? Math.round((mauUsed / maxMau) * 100) : 0,
-          aiPercent: maxAi ? Math.round((aiUsed / maxAi) * 100) : 0,
-          tokensUsed: Number(meta.totalTokensUsed) || Math.round(aiUsed * 1700),
-          estimatedCostIdr: Math.round(
-            ((Number(meta.totalTokensUsed) || Math.round(aiUsed * 1700)) /
-              1000) *
-              2.56,
-          ),
-          instances: t._count.whatsappInstances,
-        };
-      }),
-    );
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    return results;
   }
 
   async webhookLogs(limit = 200) {

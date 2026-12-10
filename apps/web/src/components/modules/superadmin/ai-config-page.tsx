@@ -7,9 +7,10 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "sonner";
-import { Brain, Save, RefreshCw, Key, ShieldCheck, Cpu, ToggleRight, Sparkles } from "lucide-react";
+import { Brain, Save, RefreshCw, Key, ShieldCheck, Cpu, ToggleRight, Sparkles, AlertTriangle } from "lucide-react";
 
 interface AiConfig {
   defaultProvider: string;
@@ -31,32 +32,102 @@ const DEFAULT_CONFIG: AiConfig = {
   securityBypassMode: false,
 };
 
+function unwrapPayload(json: any) {
+  return json && typeof json === "object" && "data" in json ? json.data : json;
+}
+
+function parseOnboardingValue(raw: any): boolean {
+  return Boolean(
+    raw === true ||
+      raw === "true" ||
+      raw?.value === true ||
+      raw?.value === "true" ||
+      raw?.disabled === true
+  );
+}
+
 export function AiConfigPage() {
-  const [config, setConfig] = useState<AiConfig>(DEFAULT_CONFIG);
-  const [disableGlobalOnboarding, setDisableGlobalOnboarding] = useState(false);
+  const [config, setConfig] = useState<AiConfig | null>(null);
+  const [disableGlobalOnboarding, setDisableGlobalOnboarding] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [isUnsetAiConfig, setIsUnsetAiConfig] = useState(false);
+  const [isUnsetOnboarding, setIsUnsetOnboarding] = useState(false);
 
   const fetchConfig = async () => {
     setLoading(true);
+    setLoadError(null);
     try {
-      const [aiRes, obRes] = await Promise.all([
+      const [aiResult, obResult] = await Promise.allSettled([
         fetch("/api/v1/platform/config/ai_config"),
         fetch("/api/v1/platform/config/disable_global_onboarding"),
       ]);
-      const json = await aiRes.json();
-      const val = json?.data || json;
-      if (val && typeof val === "object") {
-        setConfig({ ...DEFAULT_CONFIG, ...val });
+
+      const errors: string[] = [];
+
+      if (aiResult.status === "rejected") {
+        errors.push(`Konfigurasi AI: ${aiResult.reason?.message || "gagal menghubungi server"}`);
+        setConfig(null);
+        setIsUnsetAiConfig(false);
+      } else {
+        const aiRes = aiResult.value;
+        const json = await aiRes.json().catch(() => null);
+        if (!aiRes.ok) {
+          errors.push(`Konfigurasi AI: ${json?.message || `HTTP ${aiRes.status}`}`);
+          setConfig(null);
+          setIsUnsetAiConfig(false);
+        } else {
+          const val = unwrapPayload(json);
+          if (val === null || val === undefined) {
+            setIsUnsetAiConfig(true);
+            setConfig({ ...DEFAULT_CONFIG });
+          } else if (typeof val === "object" && !Array.isArray(val)) {
+            setIsUnsetAiConfig(false);
+            setConfig({ ...DEFAULT_CONFIG, ...val });
+          } else {
+            errors.push("Konfigurasi AI: format respons server tidak valid");
+            setConfig(null);
+            setIsUnsetAiConfig(false);
+          }
+        }
       }
 
-      if (obRes.ok) {
-        const obJson = await obRes.json();
-        const obVal = obJson?.data?.value ?? obJson?.value;
-        setDisableGlobalOnboarding(Boolean(obVal === true || obVal === 'true'));
+      if (obResult.status === "rejected") {
+        errors.push(`Onboarding Global: ${obResult.reason?.message || "gagal menghubungi server"}`);
+        setDisableGlobalOnboarding(null);
+        setIsUnsetOnboarding(false);
+      } else {
+        const obRes = obResult.value;
+        const obJson = await obRes.json().catch(() => null);
+        if (!obRes.ok) {
+          errors.push(`Onboarding Global: ${obJson?.message || `HTTP ${obRes.status}`}`);
+          setDisableGlobalOnboarding(null);
+          setIsUnsetOnboarding(false);
+        } else {
+          const obRaw = unwrapPayload(obJson);
+          if (obRaw === null || obRaw === undefined) {
+            setIsUnsetOnboarding(true);
+            setDisableGlobalOnboarding(false);
+          } else {
+            setIsUnsetOnboarding(false);
+            setDisableGlobalOnboarding(parseOnboardingValue(obRaw));
+          }
+        }
       }
-    } catch {
-      // fallback
+
+      if (errors.length > 0) {
+        const msg = errors.join(" | ");
+        setLoadError(msg);
+        toast.error(msg);
+      }
+    } catch (err: any) {
+      const msg = err?.message || "Gagal memuat konfigurasi AI & sistem";
+      setConfig(null);
+      setDisableGlobalOnboarding(null);
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
@@ -66,29 +137,72 @@ export function AiConfigPage() {
     fetchConfig();
   }, []);
 
+  const putPlatformConfig = async (key: string, value: unknown) => {
+    const res = await fetch(`/api/v1/platform/config/${key}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ value }),
+    });
+    const json = await res.json().catch(() => null);
+    if (!res.ok) {
+      throw new Error(json?.message || `HTTP ${res.status}`);
+    }
+    return unwrapPayload(json);
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!config || disableGlobalOnboarding === null || loadError) return;
     setSaving(true);
+    setSaveError(null);
     try {
-      await Promise.all([
-        fetch("/api/v1/platform/config/ai_config", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ value: config }),
-        }),
-        fetch("/api/v1/platform/config/disable_global_onboarding", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ value: disableGlobalOnboarding }),
-        }),
+      const [aiWrite, obWrite] = await Promise.allSettled([
+        putPlatformConfig("ai_config", config),
+        putPlatformConfig("disable_global_onboarding", disableGlobalOnboarding),
       ]);
-      toast.success("Konfigurasi AI & Sistem platform berhasil disimpan!");
-    } catch {
-      toast.error("Gagal menyimpan konfigurasi");
+
+      if (aiWrite.status === "fulfilled" && obWrite.status === "fulfilled") {
+        const savedAi = aiWrite.value?.value;
+        if (savedAi && typeof savedAi === "object" && !Array.isArray(savedAi)) {
+          setConfig({ ...DEFAULT_CONFIG, ...savedAi });
+        }
+        const savedOb = obWrite.value?.value;
+        if (savedOb !== undefined) {
+          setDisableGlobalOnboarding(parseOnboardingValue(savedOb));
+        }
+        setIsUnsetAiConfig(false);
+        setIsUnsetOnboarding(false);
+        setSaveError(null);
+        toast.success("Konfigurasi AI & Sistem platform berhasil disimpan!");
+        return;
+      }
+
+      if (aiWrite.status === "rejected" && obWrite.status === "rejected") {
+        const msg = `Gagal menyimpan Konfigurasi AI (${aiWrite.reason?.message || "error"}) dan Onboarding Global (${obWrite.reason?.message || "error"}). Memuat ulang nilai otoritatif dari server.`;
+        setSaveError(msg);
+        toast.error(msg);
+        await fetchConfig();
+        return;
+      }
+
+      const partialMsg =
+        aiWrite.status === "fulfilled"
+          ? `Penyimpanan parsial: Konfigurasi Model AI tersimpan, tetapi Onboarding Global gagal disimpan (${obWrite.status === "rejected" ? obWrite.reason?.message || "error" : "error"}). Memuat ulang nilai otoritatif dari server.`
+          : `Penyimpanan parsial: Onboarding Global tersimpan, tetapi Konfigurasi Model AI gagal disimpan (${aiWrite.status === "rejected" ? aiWrite.reason?.message || "error" : "error"}). Memuat ulang nilai otoritatif dari server.`;
+      setSaveError(partialMsg);
+      toast.error(partialMsg);
+      await fetchConfig();
+    } catch (err: any) {
+      const msg = err?.message || "Gagal menyimpan konfigurasi";
+      setSaveError(msg);
+      toast.error(msg);
+      await fetchConfig();
     } finally {
       setSaving(false);
     }
   };
+
+  const canRenderForm = Boolean(config && disableGlobalOnboarding !== null && !loadError);
 
   return (
     <div className="space-y-5">
@@ -99,10 +213,66 @@ export function AiConfigPage() {
             Pengaturan engine AI global, model LLM default, vision, dan security bypass
           </p>
         </div>
-        <Button onClick={fetchConfig} variant="outline" size="sm" className="h-8 text-xs gap-1.5">
-          <RefreshCw className="h-3.5 w-3.5" /> Refresh
+        <Button onClick={fetchConfig} variant="outline" size="sm" className="h-8 text-xs gap-1.5" disabled={loading || saving}>
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} /> Refresh
         </Button>
       </div>
+
+      {loading && !canRenderForm ? (
+        <div className="space-y-4">
+          <Card className="p-5 space-y-3">
+            <Skeleton className="h-5 w-52" />
+            <div className="grid md:grid-cols-2 gap-4">
+              <Skeleton className="h-14 w-full" />
+              <Skeleton className="h-14 w-full" />
+              <Skeleton className="h-14 w-full" />
+              <Skeleton className="h-14 w-full" />
+            </div>
+          </Card>
+          <Card className="p-5 space-y-3">
+            <Skeleton className="h-5 w-48" />
+            <Skeleton className="h-24 w-full" />
+          </Card>
+        </div>
+      ) : !canRenderForm ? (
+        <Card className="p-8 border-rose-300 bg-rose-50/50 dark:bg-rose-950/20 text-center space-y-3">
+          <AlertTriangle className="h-8 w-8 text-rose-600 mx-auto" />
+          <div className="space-y-1">
+            <p className="text-sm font-bold text-rose-800 dark:text-rose-200">
+              Gagal Memuat Konfigurasi AI &amp; Sistem
+            </p>
+            <p className="text-xs text-rose-700 dark:text-rose-300">{loadError}</p>
+          </div>
+          <Button onClick={fetchConfig} variant="outline" size="sm" className="h-8 text-xs gap-1.5 border-rose-300">
+            <RefreshCw className="h-3.5 w-3.5" /> Coba Lagi
+          </Button>
+        </Card>
+      ) : (
+      <>
+        {saveError && (
+          <div className="p-3.5 rounded-xl border border-rose-300 bg-rose-50 dark:bg-rose-950/40 text-rose-900 dark:text-rose-200 flex items-start gap-2.5 text-xs">
+            <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">Perhatian Penyimpanan Konfigurasi</p>
+              <p className="opacity-90">{saveError}</p>
+            </div>
+          </div>
+        )}
+
+        {(isUnsetAiConfig || isUnsetOnboarding) && (
+          <div className="p-3.5 rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 flex items-start gap-2.5 text-xs">
+            <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">Sebagian Konfigurasi Belum Disimpan di Server</p>
+              <p className="opacity-90">
+                {[
+                  isUnsetAiConfig && "Model AI & Prompt Global belum diset (menampilkan nilai awal siap simpan)",
+                  isUnsetOnboarding && "Kontrol Onboarding Global belum diset (default: nonaktif / off)",
+                ].filter(Boolean).join(" • ")}
+              </p>
+            </div>
+          </div>
+        )}
 
       <form onSubmit={handleSave} className="space-y-4">
         {/* Core Engine Config */}
@@ -116,8 +286,8 @@ export function AiConfigPage() {
             <div className="space-y-1.5">
               <Label>Provider AI Utama</Label>
               <Input
-                value={config.defaultProvider}
-                onChange={(e) => setConfig({ ...config, defaultProvider: e.target.value })}
+                value={config!.defaultProvider}
+                onChange={(e) => setConfig({ ...config!, defaultProvider: e.target.value })}
                 className="h-8 text-xs"
                 placeholder="openrouter / openai"
               />
@@ -127,8 +297,8 @@ export function AiConfigPage() {
             <div className="space-y-1.5">
               <Label>Model Text / Chatbot Default</Label>
               <Input
-                value={config.defaultModel}
-                onChange={(e) => setConfig({ ...config, defaultModel: e.target.value })}
+                value={config!.defaultModel}
+                onChange={(e) => setConfig({ ...config!, defaultModel: e.target.value })}
                 className="h-8 text-xs font-mono"
                 placeholder="deepseek/deepseek-v4-flash-0731"
               />
@@ -138,8 +308,8 @@ export function AiConfigPage() {
             <div className="space-y-1.5">
               <Label>Model Vision (Analisis Foto)</Label>
               <Input
-                value={config.visionModel}
-                onChange={(e) => setConfig({ ...config, visionModel: e.target.value })}
+                value={config!.visionModel}
+                onChange={(e) => setConfig({ ...config!, visionModel: e.target.value })}
                 className="h-8 text-xs font-mono"
                 placeholder="meta-llama/llama-4-scout-17b-16e-instruct"
               />
@@ -149,8 +319,8 @@ export function AiConfigPage() {
             <div className="space-y-1.5">
               <Label>Model Embedding RAG</Label>
               <Input
-                value={config.embeddingModel}
-                onChange={(e) => setConfig({ ...config, embeddingModel: e.target.value })}
+                value={config!.embeddingModel}
+                onChange={(e) => setConfig({ ...config!, embeddingModel: e.target.value })}
                 className="h-8 text-xs font-mono"
                 placeholder="qwen/qwen3-embedding-8b"
               />
@@ -171,8 +341,8 @@ export function AiConfigPage() {
               <Label>Global System Prompt Baseline</Label>
               <Textarea
                 rows={4}
-                value={config.globalSystemPrompt}
-                onChange={(e) => setConfig({ ...config, globalSystemPrompt: e.target.value })}
+                value={config!.globalSystemPrompt}
+                onChange={(e) => setConfig({ ...config!, globalSystemPrompt: e.target.value })}
                 className="text-xs"
               />
               <p className="text-[10px] text-muted-foreground">
@@ -187,8 +357,8 @@ export function AiConfigPage() {
                 step="0.05"
                 min="0"
                 max="1"
-                value={config.temperature}
-                onChange={(e) => setConfig({ ...config, temperature: parseFloat(e.target.value) || 0.3 })}
+                value={config!.temperature}
+                onChange={(e) => setConfig({ ...config!, temperature: parseFloat(e.target.value) || 0.3 })}
                 className="h-8 text-xs font-mono"
               />
               <p className="text-[10px] text-muted-foreground">Nilai rendah (0.1-0.3) membuat jawaban lebih faktual & minim halusinasi.</p>
@@ -220,18 +390,20 @@ export function AiConfigPage() {
               </p>
             </div>
             <Switch
-              checked={disableGlobalOnboarding}
+              checked={disableGlobalOnboarding!}
               onCheckedChange={setDisableGlobalOnboarding}
             />
           </div>
         </Card>
 
         <div className="flex justify-end">
-          <Button type="submit" disabled={saving} className="bg-emerald-600 hover:bg-emerald-700 text-white gap-1.5 text-xs">
+          <Button type="submit" disabled={saving || loading} className="bg-emerald-600 hover:bg-emerald-700 text-white gap-1.5 text-xs">
             <Save className="h-4 w-4" /> {saving ? "Menyimpan..." : "Simpan Konfigurasi AI"}
           </Button>
         </div>
       </form>
+      </>
+      )}
     </div>
   );
 }
