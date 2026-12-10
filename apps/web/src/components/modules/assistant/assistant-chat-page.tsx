@@ -248,32 +248,127 @@ export function AssistantChatPage() {
     }
   };
 
-  const loadAssistantSession = async () => {
+  const assistantSessionNameRef = useRef<string | null>(null);
+  assistantSessionNameRef.current = assistantSession?.name ?? null;
+
+  const sessionCheckRef = useRef({
+    inFlight: false,
+    stopped: false,
+    consecutiveErrors: 0,
+    lastCheckedAt: 0,
+  });
+
+  const markAssistantOffline = () => {
+    setAssistantSession((prev) =>
+      prev ? { ...prev, status: "offline" } : null,
+    );
+  };
+
+  const loadAssistantSession = async (force = false) => {
+    const state = sessionCheckRef.current;
+    if (state.stopped || state.inFlight) return;
+    if (!force && typeof document !== "undefined" && document.hidden) return;
+    const now = Date.now();
+    if (!force && now - state.lastCheckedAt < 10_000) return;
+
+    state.inFlight = true;
+    state.lastCheckedAt = now;
+    const knownSessionName = assistantSessionNameRef.current;
     try {
+      if (!force && knownSessionName) {
+        const res = await fetch(
+          `/api/v1/waha/instances/${encodeURIComponent(knownSessionName)}/status?lightweight=1`,
+        );
+        if (res.status === 401 || res.status === 403) {
+          state.stopped = true;
+          markAssistantOffline();
+          return;
+        }
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const raw = await res.json();
+        state.consecutiveErrors = 0;
+        const payload = raw?.data ?? raw;
+        const isWorking =
+          String(payload?.status || "").toUpperCase() === "WORKING";
+        setAssistantSession({
+          name: payload?.name || knownSessionName,
+          status: isWorking ? "working" : "offline",
+        });
+        return;
+      }
+
       const tenantQuery = user?.tenantId ? `?tenantId=${user.tenantId}` : "";
       const res = await fetch(`/api/v1/waha/instances${tenantQuery}`);
-      if (!res.ok) return;
+      if (res.status === 401 || res.status === 403) {
+        state.stopped = true;
+        markAssistantOffline();
+        return;
+      }
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
       const json = await res.json();
+      state.consecutiveErrors = 0;
       const list: any[] = Array.isArray(json?.data)
         ? json.data
         : Array.isArray(json)
           ? json
           : [];
-      const found = list.find((s) => String(s?.name || "").startsWith("asisten-"));
+      const found = list.find((s) =>
+        String(s?.instanceName || s?.name || "")
+          .toLowerCase()
+          .startsWith("asisten-"),
+      );
       if (found) {
+        const isWorking =
+          String(found.status || "").toUpperCase() === "WORKING";
         setAssistantSession({
-          name: found.name,
-          status: String(found.status || "offline").toLowerCase(),
+          name: found.instanceName || found.name,
+          status: isWorking ? "working" : "offline",
         });
+      } else {
+        markAssistantOffline();
       }
     } catch {
-      // ignore session status fetch error
+      state.consecutiveErrors += 1;
+      markAssistantOffline();
+    } finally {
+      state.inFlight = false;
     }
   };
 
   useEffect(() => {
+    sessionCheckRef.current = {
+      inFlight: false,
+      stopped: false,
+      consecutiveErrors: 0,
+      lastCheckedAt: 0,
+    };
     loadWhitelist();
-    loadAssistantSession();
+    loadAssistantSession(true);
+
+    const onVisibility = () => {
+      if (
+        typeof document !== "undefined" &&
+        !document.hidden &&
+        !sessionCheckRef.current.stopped
+      ) {
+        sessionCheckRef.current.consecutiveErrors = 0;
+        loadAssistantSession(false);
+      }
+    };
+    const interval = setInterval(() => {
+      if (sessionCheckRef.current.consecutiveErrors >= 5) return;
+      loadAssistantSession(false);
+    }, 30_000);
+
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [user?.tenantId]);
 
   // 1. Muat riwayat percakapan nyata dari database saat berpindah kontak whitelist
@@ -290,6 +385,10 @@ export function AssistantChatPage() {
 
     const syncLatest = () => {
       loadWhitelist(true);
+      if (!sessionCheckRef.current.stopped) {
+        sessionCheckRef.current.consecutiveErrors = 0;
+        loadAssistantSession(false);
+      }
       if (activePhoneRef.current) {
         fetchMessages(activePhoneRef.current);
       }
@@ -479,7 +578,6 @@ export function AssistantChatPage() {
       ? messagesByPhone[targetPhone]
       : [welcomeMessageFor(activeContact)];
 
-    if (!customText) setInput("");
     setIsTyping(true);
 
     try {
@@ -489,15 +587,36 @@ export function AssistantChatPage() {
         body: JSON.stringify({ phone: targetPhone, text: q }),
       });
 
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       const data = json?.data ?? json;
 
-      if (!res.ok) {
+      if (data?.sentViaWaha === true && data?.statusPersisted === false) {
+        if (!customText && activePhoneRef.current === targetPhone) {
+          setInput("");
+        }
+        toast.warning(
+          data?.message ||
+            "Pesan sudah terkirim ke WhatsApp, tetapi gagal menyimpan riwayat ke database. Jangan kirim ulang agar tidak duplikat.",
+        );
+        return;
+      }
+
+      if (
+        !res.ok ||
+        data?.sent === false ||
+        data?.devGuarded ||
+        data?.statusPersisted === false ||
+        !data?.id
+      ) {
         throw new Error(data?.message || "Gagal mengirim pesan ke WhatsApp");
       }
 
+      if (!customText && activePhoneRef.current === targetPhone) {
+        setInput("");
+      }
+
       const sentMsg: ChatMessage = {
-        id: data?.id || "admin-" + Date.now(),
+        id: data.id,
         sender: "admin",
         text: data?.content || q,
         messageType: "text",
@@ -531,19 +650,22 @@ export function AssistantChatPage() {
                 "h-2 w-2 rounded-full",
                 assistantSession?.status === "working"
                   ? "bg-emerald-500"
-                  : assistantSession?.status === "starting"
-                    ? "bg-amber-500"
-                    : "bg-zinc-400"
+                  : "bg-rose-500"
               )}
             />
             <span className="text-xs font-semibold text-foreground truncate">
               {assistantSession?.name || "Asisten Internal HRIS"}
             </span>
           </div>
-          {assistantSession?.status === "working" && (
-            <span className="hidden sm:inline-flex items-center gap-1 text-[10px] font-medium text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-0.5 rounded-full">
+          {assistantSession?.status === "working" ? (
+            <span className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-0.5 rounded-full">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
-              WA Terhubung
+              Online
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 text-[10px] font-medium text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 px-2 py-0.5 rounded-full">
+              <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
+              Offline
             </span>
           )}
         </div>

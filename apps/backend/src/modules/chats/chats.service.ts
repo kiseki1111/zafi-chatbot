@@ -2,12 +2,16 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  BadGatewayException,
   ForbiddenException,
+  InternalServerErrorException,
   Logger,
 } from '@nestjs/common';
 import { PrismaService } from '../../core/prisma/prisma.service';
 import { WahaService } from '../waha/waha.service';
 import { ChatStreamService } from './chat-stream.service';
+
+const CONFIRMED_OUTGOING_STATUSES = ['SENT', 'DELIVERED', 'READ', 'PLAYED'];
 
 @Injectable()
 export class ChatsService {
@@ -19,22 +23,173 @@ export class ChatsService {
     private readonly chatStreamService: ChatStreamService,
   ) {}
 
+  private isVisibleChatMessage(m: {
+    senderType?: string | null;
+    status?: string | null;
+  }): boolean {
+    if (String(m?.senderType || '').trim().toLowerCase() === 'customer') {
+      return true;
+    }
+    return CONFIRMED_OUTGOING_STATUSES.includes(
+      String(m?.status || '').trim().toUpperCase(),
+    );
+  }
+
   // ponytail: samakan dengan webhook — hindari row ganda saat message.any ikut menyimpan
-  private async linkSentMessage(savedId: string, sendRes: any) {
-    const wahaMessageId = sendRes?.id?._serialized || sendRes?.id;
-    if (!wahaMessageId || !savedId) return;
+  private async confirmSentMessage(message: any, sendRes: any): Promise<any> {
+    const rawId = sendRes?.id?._serialized || sendRes?.id;
+    const wahaMessageId = typeof rawId === 'string' && rawId ? rawId : undefined;
+    if (!message?.id || typeof this.prisma.message?.update !== 'function') {
+      return {
+        ...message,
+        ...(wahaMessageId ? { wahaMessageId } : {}),
+        status: 'SENT',
+      };
+    }
     try {
-      await this.prisma.message.update({
-        where: { id: savedId },
-        data: { wahaMessageId, status: 'SENT' },
+      return await this.prisma.message.update({
+        where: { id: message.id },
+        data: {
+          status: 'SENT',
+          ...(wahaMessageId ? { wahaMessageId } : {}),
+        },
+        include: {
+          sender: { select: { id: true, name: true } },
+        },
       });
     } catch (e: any) {
-      if (e.code === 'P2002') {
+      if (e.code === 'P2002' && wahaMessageId) {
         await this.prisma.message
-          .delete({ where: { id: savedId } })
+          .delete?.({ where: { id: message.id } })
+          .catch(() => null);
+        const existing = await this.prisma.message
+          .findUnique?.({
+            where: { wahaMessageId },
+            include: { sender: { select: { id: true, name: true } } },
+          })
+          .catch(() => null);
+        if (existing) return existing;
+      }
+      throw e;
+    }
+  }
+
+  private async executeOutgoingSend(
+    conversationId: string,
+    agentId: string | undefined,
+    tenantId: string | undefined,
+    messageData: {
+      messageType: 'text' | 'image';
+      content: string;
+      metadata?: Record<string, any>;
+    },
+    sendFn: (instanceName: string, chatId: string) => Promise<any>,
+    errorLogPrefix: string,
+  ) {
+    const conversation = await this.prisma.conversation.findUnique({
+      where: { id: conversationId },
+      include: { contact: true, whatsappInstance: true },
+    });
+    if (!conversation) throw new NotFoundException('Conversation not found');
+    this.assertConversationTenant(conversation, tenantId);
+
+    const chatId = conversation.contact.phone;
+    const instanceName = conversation.instanceName;
+
+    let validAgentId: string | null = null;
+    if (agentId) {
+      const user = await this.prisma.user.findUnique({
+        where: { id: agentId },
+      });
+      if (user) validAgentId = user.id;
+    }
+
+    const pendingMessage = await this.prisma.message.create({
+      data: {
+        conversationId,
+        senderType: 'agent',
+        ...(validAgentId ? { senderId: validAgentId } : {}),
+        messageType: messageData.messageType,
+        content: messageData.content,
+        ...(messageData.metadata ? { metadata: messageData.metadata } : {}),
+        status: 'PENDING',
+      },
+    });
+
+    let sendRes: any;
+    try {
+      sendRes = await sendFn(instanceName, chatId);
+    } catch (e: any) {
+      this.logger.warn(`${errorLogPrefix}: ${e?.message || e}`);
+      if (typeof this.prisma.message?.update === 'function') {
+        await this.prisma.message
+          .update({
+            where: { id: pendingMessage.id },
+            data: { status: 'ERROR' },
+          })
           .catch(() => null);
       }
+      throw new BadGatewayException({
+        message: 'Gagal mengirim pesan ke WhatsApp. Pastikan sesi WhatsApp aktif dan terhubung.',
+        messageId: pendingMessage.id,
+      });
     }
+
+    if (sendRes?.devGuarded) {
+      this.logger.warn(
+        `${errorLogPrefix}: pengiriman diblokir oleh WAHA_DEV_TEST_PHONE (devGuarded)`,
+      );
+      if (typeof this.prisma.message?.update === 'function') {
+        await this.prisma.message
+          .update({
+            where: { id: pendingMessage.id },
+            data: { status: 'ERROR' },
+          })
+          .catch(() => null);
+      }
+      throw new BadGatewayException({
+        message:
+          'Pengiriman diblokir oleh WAHA_DEV_TEST_PHONE (mode simulasi dev, pesan tidak dikirim ke WhatsApp).',
+        devGuarded: true,
+        messageId: pendingMessage.id,
+      });
+    }
+
+    let confirmedMessage: any;
+    try {
+      confirmedMessage = await this.confirmSentMessage(pendingMessage, sendRes);
+    } catch (persistErr: any) {
+      const rawId = sendRes?.id?._serialized || sendRes?.id;
+      this.logger.error(
+        `Pesan ${pendingMessage.id} sudah dikirim ke WAHA (wahaMessageId=${typeof rawId === 'string' ? rawId : '-'}) tetapi gagal menyimpan status SENT ke DB: ${persistErr?.message || persistErr}`,
+      );
+      throw new InternalServerErrorException({
+        message:
+          'Pesan sudah terkirim ke WhatsApp, tetapi gagal menyimpan status terkirim ke database. Jangan kirim ulang sebelum memeriksa riwayat.',
+        messageId: pendingMessage.id,
+        sentViaWaha: true,
+        statusPersisted: false,
+      });
+    }
+
+    await this.prisma.conversation.update({
+      where: { id: conversationId },
+      data: { lastMessageAt: new Date() },
+    });
+
+    // SECURITY: tenantId wajib diisi — tanpa ini, filter isolasi tenant di ChatStreamService
+    // memperlakukan event sebagai "lolos ke semua subscriber" (bocor lintas-tenant).
+    this.chatStreamService.emit({
+      type: 'message',
+      data: {
+        conversationId,
+        instanceName,
+        tenantId: conversation.whatsappInstance?.tenantId || null,
+        message: confirmedMessage,
+      },
+    });
+
+    return confirmedMessage;
   }
 
   // ponytail: fail-closed — instance tanpa tenant tidak boleh diakses tenant mana pun
@@ -72,6 +227,12 @@ export class ChatsService {
         },
         contact: true,
         messages: {
+          where: {
+            OR: [
+              { senderType: 'customer' },
+              { status: { in: CONFIRMED_OUTGOING_STATUSES } },
+            ],
+          },
           orderBy: { createdAt: 'desc' },
           take: 10,
         },
@@ -79,8 +240,11 @@ export class ChatsService {
     });
 
     const mapped = conversations.map((c) => {
+      const visibleConvMessages = (c.messages || []).filter((m: any) =>
+        this.isVisibleChatMessage(m),
+      );
       let realPhone = c.contact?.phone || '';
-      for (const msg of c.messages || []) {
+      for (const msg of visibleConvMessages) {
         const meta = msg.metadata as any;
         const alt =
           meta?._data?.key?.remoteJidAlt ||
@@ -162,6 +326,7 @@ export class ChatsService {
 
       return {
         ...c,
+        messages: visibleConvMessages,
         contactName: displayName,
         contactNumber: cleanPhone,
         contactMetadata: contactMeta,
@@ -201,7 +366,13 @@ export class ChatsService {
     const safeTake = Math.min(Math.max(1, Number(take) || 20), 100);
 
     const messages = await this.prisma.message.findMany({
-      where: { conversationId },
+      where: {
+        conversationId,
+        OR: [
+          { senderType: 'customer' },
+          { status: { in: CONFIRMED_OUTGOING_STATUSES } },
+        ],
+      },
       orderBy: { createdAt: 'desc' },
       skip,
       take: safeTake,
@@ -212,7 +383,11 @@ export class ChatsService {
       },
     });
 
-    return messages.reverse(); // Return oldest first for chat UI
+    const visibleMessages = messages.filter((m: any) =>
+      this.isVisibleChatMessage(m),
+    );
+
+    return visibleMessages.reverse(); // Return oldest first for chat UI
   }
 
   // Admin membuka percakapan -- nol-kan badge unread di monitoring
@@ -362,66 +537,15 @@ export class ChatsService {
     text: string,
     tenantId?: string,
   ) {
-    const conversation = await this.prisma.conversation.findUnique({
-      where: { id: conversationId },
-      include: { contact: true, whatsappInstance: true },
-    });
-    if (!conversation) throw new NotFoundException('Conversation not found');
-    this.assertConversationTenant(conversation, tenantId);
-
-    const chatId = conversation.contact.phone;
-    const instanceName = conversation.instanceName;
-
-    let validAgentId: string | null = null;
-    if (agentId) {
-      const user = await this.prisma.user.findUnique({
-        where: { id: agentId },
-      });
-      if (user) validAgentId = user.id;
-    }
-
-    // Save to DB
-    const message = await this.prisma.message.create({
-      data: {
-        conversationId,
-        senderType: 'agent',
-        ...(validAgentId ? { senderId: validAgentId } : {}),
-        messageType: 'text',
-        content: text,
-        status: 'SENT',
-      },
-    });
-
-    // Try sending via WAHA (fails gracefully in dev/mock)
-    try {
-      const sendRes = await this.wahaService.sendMessage(instanceName, chatId, text);
-      await this.linkSentMessage(message.id, sendRes);
-    } catch (e: any) {
-      this.logger.warn(`WAHA kirim gagal (Mode Offline/Mock): ${e.message}`);
-      await this.prisma.message
-        .update({ where: { id: message.id }, data: { status: 'ERROR' } })
-        .catch(() => null);
-    }
-
-    await this.prisma.conversation.update({
-      where: { id: conversationId },
-      data: { lastMessageAt: new Date() },
-    });
-
-    // Broadcast SSE live message
-    // SECURITY: tenantId wajib diisi — tanpa ini, filter isolasi tenant di ChatStreamService
-    // memperlakukan event sebagai "lolos ke semua subscriber" (bocor lintas-tenant).
-    this.chatStreamService.emit({
-      type: 'message',
-      data: {
-        conversationId,
-        instanceName,
-        tenantId: conversation.whatsappInstance?.tenantId || null,
-        message,
-      },
-    });
-
-    return message;
+    return this.executeOutgoingSend(
+      conversationId,
+      agentId,
+      tenantId,
+      { messageType: 'text', content: text },
+      (instanceName, chatId) =>
+        this.wahaService.sendMessage(instanceName, chatId, text),
+      'WAHA kirim gagal',
+    );
   }
 
   // Admin send image from URL (already hosted image)
@@ -432,58 +556,19 @@ export class ChatsService {
     caption?: string,
     tenantId?: string,
   ) {
-    const conversation = await this.prisma.conversation.findUnique({
-      where: { id: conversationId },
-      include: { contact: true, whatsappInstance: true },
-    });
-    if (!conversation) throw new NotFoundException('Conversation not found');
-    this.assertConversationTenant(conversation, tenantId);
-
-    const chatId = conversation.contact.phone;
-    const instanceName = conversation.instanceName;
-
-    let validAgentId: string | null = null;
-    if (agentId) {
-      const user = await this.prisma.user.findUnique({
-        where: { id: agentId },
-      });
-      if (user) validAgentId = user.id;
-    }
-
-    const message = await this.prisma.message.create({
-      data: {
-        conversationId,
-        senderType: 'agent',
-        ...(validAgentId ? { senderId: validAgentId } : {}),
+    return this.executeOutgoingSend(
+      conversationId,
+      agentId,
+      tenantId,
+      {
         messageType: 'image',
         content: caption || '',
         metadata: { mediaUrl: imageUrl },
-        status: 'SENT',
       },
-    });
-
-    try {
-      const sendRes = await this.wahaService.sendImage(
-        instanceName,
-        chatId,
-        imageUrl,
-        caption,
-      );
-      await this.linkSentMessage(message.id, sendRes);
-    } catch (e: any) {
-      this.logger.warn(
-        `WAHA sendImage gagal (Mode Offline/Mock): ${e.message}`,
-      );
-      await this.prisma.message
-        .update({ where: { id: message.id }, data: { status: 'ERROR' } })
-        .catch(() => null);
-    }
-
-    await this.prisma.conversation.update({
-      where: { id: conversationId },
-      data: { lastMessageAt: new Date() },
-    });
-    return message;
+      (instanceName, chatId) =>
+        this.wahaService.sendImage(instanceName, chatId, imageUrl, caption),
+      'WAHA sendImage gagal',
+    );
   }
 
   // Admin send image from base64 upload
@@ -495,69 +580,26 @@ export class ChatsService {
     caption?: string,
     tenantId?: string,
   ) {
-    const conversation = await this.prisma.conversation.findUnique({
-      where: { id: conversationId },
-      include: { contact: true, whatsappInstance: true },
-    });
-    if (!conversation) throw new NotFoundException('Conversation not found');
-    this.assertConversationTenant(conversation, tenantId);
-
-    const chatId = conversation.contact.phone;
-    const instanceName = conversation.instanceName;
     const dataUrl = `data:${mimeType};base64,${base64}`;
-
-    let validAgentId: string | null = null;
-    if (agentId) {
-      const user = await this.prisma.user.findUnique({
-        where: { id: agentId },
-      });
-      if (user) validAgentId = user.id;
-    }
-
-    const message = await this.prisma.message.create({
-      data: {
-        conversationId,
-        senderType: 'agent',
-        ...(validAgentId ? { senderId: validAgentId } : {}),
+    return this.executeOutgoingSend(
+      conversationId,
+      agentId,
+      tenantId,
+      {
         messageType: 'image',
         content: caption || '',
         metadata: { mediaUrl: dataUrl },
-        status: 'SENT',
       },
-    });
-
-    // Coba kirim via WAHA
-    try {
-      const { default: axios } = await import('axios');
-      const wahaUrl = process.env.WAHA_API_URL || 'http://127.0.0.1:3000';
-      const apiKey =
-        process.env.WAHA_API_KEY || process.env.WHATSAPP_API_KEY || '';
-
-      const sendRes = await axios.post(
-        `${wahaUrl}/api/sendImage`,
-        {
-          session: instanceName,
+      (instanceName, chatId) =>
+        this.wahaService.sendImageBase64(
+          instanceName,
           chatId,
-          file: { mimetype: mimeType, filename: 'image.jpg', data: base64 },
-          ...(caption ? { caption } : {}),
-        },
-        { headers: { 'X-Api-Key': apiKey } },
-      );
-      await this.linkSentMessage(message.id, sendRes.data);
-    } catch (e: any) {
-      this.logger.warn(
-        `WAHA sendImage base64 gagal (Mode Offline/Mock): ${e.message}`,
-      );
-      await this.prisma.message
-        .update({ where: { id: message.id }, data: { status: 'ERROR' } })
-        .catch(() => null);
-    }
-
-    await this.prisma.conversation.update({
-      where: { id: conversationId },
-      data: { lastMessageAt: new Date() },
-    });
-    return message;
+          base64,
+          mimeType,
+          caption,
+        ),
+      'WAHA sendImage base64 gagal',
+    );
   }
 
   // Simulation: Mock incoming customer message (text or image)

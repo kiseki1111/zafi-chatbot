@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Header, Optional, Param, Patch, Post, Query, Req, Sse, UseGuards } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Header, InternalServerErrorException, Optional, Param, Patch, Post, Query, Req, Sse, UseGuards } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { EMPTY, Observable } from 'rxjs';
 import { PrismaService } from '../../core/prisma/prisma.service';
@@ -216,7 +216,6 @@ export class HrisController {
           where: {
             tenantId,
             instanceName: { startsWith: 'asisten-' },
-            status: 'WORKING',
           },
         })
       : null;
@@ -232,12 +231,64 @@ export class HrisController {
       throw new BadRequestException('Layanan WAHA tidak tersedia.');
     }
 
-    await wahaService.sendText(session.instanceName, `${cleanPhone}@c.us`, text);
-    const saved = this.hrisAssistant
-      ? await this.hrisAssistant.recordAdminMessage(tenantId, cleanPhone, text)
-      : { id: `admin-${Date.now()}`, phone: cleanPhone, content: text };
+    const liveSession =
+      typeof wahaService.getLiveStatus === 'function'
+        ? await wahaService.getLiveStatus(session.instanceName)
+        : await wahaService.getSession(session.instanceName);
+    if (String(liveSession?.status || '').toUpperCase() !== 'WORKING') {
+      throw new BadGatewayException(
+        'Sesi WhatsApp Asisten sedang Offline. Hubungkan ulang di Pengaturan sebelum mengirim pesan.',
+      );
+    }
 
-    return { sent: true, ...saved };
+    let sendRes: any;
+    try {
+      sendRes = await wahaService.sendText(
+        session.instanceName,
+        `${cleanPhone}@c.us`,
+        text,
+      );
+    } catch {
+      throw new BadGatewayException(
+        'Gagal mengirim pesan ke WhatsApp melalui WAHA. Pastikan sesi Asisten terhubung.',
+      );
+    }
+    if (sendRes?.devGuarded) {
+      throw new BadGatewayException(
+        'Pengiriman diblokir oleh WAHA_DEV_TEST_PHONE (mode simulasi dev, pesan tidak dikirim ke WhatsApp).',
+      );
+    }
+    if (!this.hrisAssistant) {
+      return {
+        sent: true,
+        sentViaWaha: true,
+        statusPersisted: false,
+        phone: cleanPhone,
+        content: text,
+      };
+    }
+
+    const saved = await this.hrisAssistant.recordAdminMessage(
+      tenantId,
+      cleanPhone,
+      text,
+    );
+    if (!saved.statusPersisted) {
+      throw new InternalServerErrorException({
+        message:
+          'Pesan sudah terkirim ke WhatsApp, tetapi gagal menyimpan riwayat ke database. Jangan kirim ulang sebelum memeriksa WhatsApp/riwayat.',
+        sentViaWaha: true,
+        statusPersisted: false,
+        phone: saved.phone,
+      });
+    }
+
+    return {
+      sent: true,
+      sentViaWaha: true,
+      statusPersisted: true,
+      ...saved,
+    };
   }
 
   // --- Whitelist Nomor WA Asisten HR & Finance (per-tenant) ---
