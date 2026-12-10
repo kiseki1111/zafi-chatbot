@@ -317,7 +317,11 @@ function TenantReadOnlyPreviewDialog({
                   <div className="flex justify-between gap-2">
                     <span>Status:</span>
                     <Badge variant="outline" className="text-[10px]">
-                      {user.isActive !== false ? "Aktif" : "Nonaktif"}
+                      {typeof user.isActive === "boolean"
+                        ? user.isActive
+                          ? "Aktif"
+                          : "Nonaktif"
+                        : "Tidak diketahui"}
                     </Badge>
                   </div>
                 </div>

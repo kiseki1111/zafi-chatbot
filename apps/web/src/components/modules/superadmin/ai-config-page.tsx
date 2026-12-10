@@ -32,8 +32,21 @@ const DEFAULT_CONFIG: AiConfig = {
   securityBypassMode: false,
 };
 
-function unwrapPayload(json: any) {
-  return json && typeof json === "object" && "data" in json ? json.data : json;
+function extractWrappedData(json: unknown, context: string): unknown {
+  if (!json || typeof json !== "object" || Array.isArray(json) || !("data" in json)) {
+    throw new Error(`${context}: respons server tidak valid atau kosong`);
+  }
+  return (json as { data: unknown }).data;
+}
+
+function isValidOnboardingPayload(raw: unknown): boolean {
+  if (typeof raw === "boolean" || raw === "true" || raw === "false") {
+    return true;
+  }
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return "value" in raw || "disabled" in raw;
+  }
+  return false;
 }
 
 function parseOnboardingValue(raw: any): boolean {
@@ -73,21 +86,26 @@ export function AiConfigPage() {
         setIsUnsetAiConfig(false);
       } else {
         const aiRes = aiResult.value;
-        const json = await aiRes.json().catch(() => null);
         if (!aiRes.ok) {
-          errors.push(`Konfigurasi AI: ${json?.message || `HTTP ${aiRes.status}`}`);
+          const errJson = await aiRes.json().catch(() => null);
+          errors.push(`Konfigurasi AI: ${errJson?.message || `HTTP ${aiRes.status}`}`);
           setConfig(null);
           setIsUnsetAiConfig(false);
         } else {
-          const val = unwrapPayload(json);
-          if (val === null || val === undefined) {
-            setIsUnsetAiConfig(true);
-            setConfig({ ...DEFAULT_CONFIG });
-          } else if (typeof val === "object" && !Array.isArray(val)) {
-            setIsUnsetAiConfig(false);
-            setConfig({ ...DEFAULT_CONFIG, ...val });
-          } else {
-            errors.push("Konfigurasi AI: format respons server tidak valid");
+          try {
+            const json = await aiRes.json();
+            const val = extractWrappedData(json, "Konfigurasi AI");
+            if (val === null) {
+              setIsUnsetAiConfig(true);
+              setConfig({ ...DEFAULT_CONFIG });
+            } else if (val && typeof val === "object" && !Array.isArray(val)) {
+              setIsUnsetAiConfig(false);
+              setConfig({ ...DEFAULT_CONFIG, ...(val as Partial<AiConfig>) });
+            } else {
+              throw new Error("Konfigurasi AI: format respons server tidak valid");
+            }
+          } catch (parseErr: any) {
+            errors.push(parseErr?.message || "Konfigurasi AI: respons JSON server tidak valid");
             setConfig(null);
             setIsUnsetAiConfig(false);
           }
@@ -100,19 +118,28 @@ export function AiConfigPage() {
         setIsUnsetOnboarding(false);
       } else {
         const obRes = obResult.value;
-        const obJson = await obRes.json().catch(() => null);
         if (!obRes.ok) {
-          errors.push(`Onboarding Global: ${obJson?.message || `HTTP ${obRes.status}`}`);
+          const errJson = await obRes.json().catch(() => null);
+          errors.push(`Onboarding Global: ${errJson?.message || `HTTP ${obRes.status}`}`);
           setDisableGlobalOnboarding(null);
           setIsUnsetOnboarding(false);
         } else {
-          const obRaw = unwrapPayload(obJson);
-          if (obRaw === null || obRaw === undefined) {
-            setIsUnsetOnboarding(true);
-            setDisableGlobalOnboarding(false);
-          } else {
+          try {
+            const obJson = await obRes.json();
+            const obRaw = extractWrappedData(obJson, "Onboarding Global");
+            if (obRaw === null) {
+              setIsUnsetOnboarding(true);
+              setDisableGlobalOnboarding(false);
+            } else if (isValidOnboardingPayload(obRaw)) {
+              setIsUnsetOnboarding(false);
+              setDisableGlobalOnboarding(parseOnboardingValue(obRaw));
+            } else {
+              throw new Error("Onboarding Global: format respons server tidak valid");
+            }
+          } catch (parseErr: any) {
+            errors.push(parseErr?.message || "Onboarding Global: respons JSON server tidak valid");
+            setDisableGlobalOnboarding(null);
             setIsUnsetOnboarding(false);
-            setDisableGlobalOnboarding(parseOnboardingValue(obRaw));
           }
         }
       }
@@ -143,11 +170,21 @@ export function AiConfigPage() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ value }),
     });
-    const json = await res.json().catch(() => null);
     if (!res.ok) {
-      throw new Error(json?.message || `HTTP ${res.status}`);
+      const errJson = await res.json().catch(() => null);
+      throw new Error(errJson?.message || `HTTP ${res.status}`);
     }
-    return unwrapPayload(json);
+    let json: unknown;
+    try {
+      json = await res.json();
+    } catch {
+      throw new Error(`Konfirmasi penyimpanan ${key} dari server bukan JSON yang valid`);
+    }
+    const saved = extractWrappedData(json, `Simpan ${key}`) as any;
+    if (!saved || typeof saved !== "object" || !("value" in saved)) {
+      throw new Error(`Server tidak mengembalikan konfirmasi nilai ${key} yang valid`);
+    }
+    return saved;
   };
 
   const handleSave = async (e: React.FormEvent) => {

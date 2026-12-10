@@ -220,8 +220,11 @@ const TIER_HEADER_STYLES: Record<string, { bg: string; text: string; border: str
   },
 };
 
-function unwrapPayload(json: any) {
-  return json && typeof json === "object" && "data" in json ? json.data : json;
+function extractWrappedData(json: unknown, context: string): unknown {
+  if (!json || typeof json !== "object" || Array.isArray(json) || !("data" in json)) {
+    throw new Error(`${context}: respons server tidak valid atau kosong`);
+  }
+  return (json as { data: unknown }).data;
 }
 
 function mergeWithOfficialPlans(rawPlans: any[]): PlanTier[] {
@@ -245,13 +248,20 @@ export function PricingPlansPage() {
     setLoadError(null);
     try {
       const res = await fetch("/api/v1/platform/config/pricing");
-      const json = await res.json().catch(() => null);
       if (!res.ok) {
-        throw new Error(json?.message || `Gagal memuat konfigurasi paket (HTTP ${res.status})`);
+        const errJson = await res.json().catch(() => null);
+        throw new Error(errJson?.message || `Gagal memuat konfigurasi paket (HTTP ${res.status})`);
       }
 
-      const val = unwrapPayload(json);
-      if (val === null || val === undefined || (Array.isArray(val) && val.length === 0)) {
+      let json: unknown;
+      try {
+        json = await res.json();
+      } catch {
+        throw new Error("Respons konfigurasi paket dari server bukan JSON yang valid");
+      }
+
+      const val = extractWrappedData(json, "Konfigurasi paket");
+      if (val === null || (Array.isArray(val) && val.length === 0)) {
         setIsUnsetConfig(true);
         setPlans(OFFICIAL_DEFAULT_PLANS);
       } else if (Array.isArray(val)) {
@@ -286,17 +296,27 @@ export function PricingPlansPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ value: updated }),
       });
-      const json = await res.json().catch(() => null);
       if (!res.ok) {
-        throw new Error(json?.message || `Gagal menyimpan perubahan paket (HTTP ${res.status})`);
+        const errJson = await res.json().catch(() => null);
+        throw new Error(errJson?.message || `Gagal menyimpan perubahan paket (HTTP ${res.status})`);
       }
 
-      const savedPayload = unwrapPayload(json);
+      let json: unknown;
+      try {
+        json = await res.json();
+      } catch {
+        throw new Error("Konfirmasi penyimpanan paket dari server bukan JSON yang valid");
+      }
+
+      const savedPayload = extractWrappedData(json, "Simpan konfigurasi paket") as any;
       const confirmedPlans = Array.isArray(savedPayload?.value)
         ? savedPayload.value
         : Array.isArray(savedPayload)
           ? savedPayload
-          : updated;
+          : null;
+      if (!confirmedPlans) {
+        throw new Error("Server tidak mengembalikan konfirmasi konfigurasi paket yang valid");
+      }
       setPlans(mergeWithOfficialPlans(confirmedPlans));
       setIsUnsetConfig(false);
       toast.success(`Paket ${editingPlan.name} berhasil diperbarui`);
@@ -319,17 +339,27 @@ export function PricingPlansPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ value: OFFICIAL_DEFAULT_PLANS }),
       });
-      const json = await res.json().catch(() => null);
       if (!res.ok) {
-        throw new Error(json?.message || `Gagal mereset skema paket (HTTP ${res.status})`);
+        const errJson = await res.json().catch(() => null);
+        throw new Error(errJson?.message || `Gagal mereset skema paket (HTTP ${res.status})`);
       }
 
-      const savedPayload = unwrapPayload(json);
+      let json: unknown;
+      try {
+        json = await res.json();
+      } catch {
+        throw new Error("Konfirmasi reset paket dari server bukan JSON yang valid");
+      }
+
+      const savedPayload = extractWrappedData(json, "Reset konfigurasi paket") as any;
       const confirmedPlans = Array.isArray(savedPayload?.value)
         ? savedPayload.value
         : Array.isArray(savedPayload)
           ? savedPayload
-          : OFFICIAL_DEFAULT_PLANS;
+          : null;
+      if (!confirmedPlans) {
+        throw new Error("Server tidak mengembalikan konfirmasi reset paket yang valid");
+      }
       setPlans(mergeWithOfficialPlans(confirmedPlans));
       setIsUnsetConfig(false);
       toast.success("Skema paket berhasil dikembalikan ke standar resmi");

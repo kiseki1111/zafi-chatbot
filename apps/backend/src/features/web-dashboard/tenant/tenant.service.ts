@@ -1765,6 +1765,7 @@ Berikan jawaban yang natural seperti CS manusia sungguhan. Jangan menggunakan ba
             name: true,
             email: true,
             role: true,
+            isActive: true,
             createdAt: true,
           },
         },
