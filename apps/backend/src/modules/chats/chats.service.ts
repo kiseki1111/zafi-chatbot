@@ -4,6 +4,7 @@ import {
   BadRequestException,
   BadGatewayException,
   ForbiddenException,
+  InternalServerErrorException,
   Logger,
 } from '@nestjs/common';
 import { PrismaService } from '../../core/prisma/prisma.service';
@@ -53,13 +54,7 @@ export class ChatsService {
             include: { sender: { select: { id: true, name: true } } },
           })
           .catch(() => null);
-        return (
-          existing || {
-            ...message,
-            wahaMessageId,
-            status: 'SENT',
-          }
-        );
+        if (existing) return existing;
       }
       throw e;
     }
@@ -126,7 +121,42 @@ export class ChatsService {
       });
     }
 
-    const confirmedMessage = await this.confirmSentMessage(pendingMessage, sendRes);
+    if (sendRes?.devGuarded) {
+      this.logger.warn(
+        `${errorLogPrefix}: pengiriman diblokir oleh WAHA_DEV_TEST_PHONE (devGuarded)`,
+      );
+      if (typeof this.prisma.message?.update === 'function') {
+        await this.prisma.message
+          .update({
+            where: { id: pendingMessage.id },
+            data: { status: 'ERROR' },
+          })
+          .catch(() => null);
+      }
+      throw new BadGatewayException({
+        message:
+          'Pengiriman diblokir oleh WAHA_DEV_TEST_PHONE (mode simulasi dev, pesan tidak dikirim ke WhatsApp).',
+        devGuarded: true,
+        messageId: pendingMessage.id,
+      });
+    }
+
+    let confirmedMessage: any;
+    try {
+      confirmedMessage = await this.confirmSentMessage(pendingMessage, sendRes);
+    } catch (persistErr: any) {
+      const rawId = sendRes?.id?._serialized || sendRes?.id;
+      this.logger.error(
+        `Pesan ${pendingMessage.id} sudah dikirim ke WAHA (wahaMessageId=${typeof rawId === 'string' ? rawId : '-'}) tetapi gagal menyimpan status SENT ke DB: ${persistErr?.message || persistErr}`,
+      );
+      throw new InternalServerErrorException({
+        message:
+          'Pesan sudah terkirim ke WhatsApp, tetapi gagal menyimpan status terkirim ke database. Jangan kirim ulang sebelum memeriksa riwayat.',
+        messageId: pendingMessage.id,
+        sentViaWaha: true,
+        statusPersisted: false,
+      });
+    }
 
     await this.prisma.conversation.update({
       where: { id: conversationId },
@@ -183,6 +213,12 @@ export class ChatsService {
         },
         contact: true,
         messages: {
+          where: {
+            NOT: {
+              senderType: { not: 'customer' },
+              status: { in: ['PENDING', 'PENDING_RETRY', 'ERROR'] },
+            },
+          },
           orderBy: { createdAt: 'desc' },
           take: 10,
         },
@@ -312,7 +348,13 @@ export class ChatsService {
     const safeTake = Math.min(Math.max(1, Number(take) || 20), 100);
 
     const messages = await this.prisma.message.findMany({
-      where: { conversationId },
+      where: {
+        conversationId,
+        NOT: {
+          senderType: { not: 'customer' },
+          status: { in: ['PENDING', 'PENDING_RETRY', 'ERROR'] },
+        },
+      },
       orderBy: { createdAt: 'desc' },
       skip,
       take: safeTake,
@@ -323,7 +365,15 @@ export class ChatsService {
       },
     });
 
-    return messages.reverse(); // Return oldest first for chat UI
+    const visibleMessages = messages.filter(
+      (m: any) =>
+        m.senderType === 'customer' ||
+        !['PENDING', 'PENDING_RETRY', 'ERROR'].includes(
+          String(m.status || '').toUpperCase(),
+        ),
+    );
+
+    return visibleMessages.reverse(); // Return oldest first for chat UI
   }
 
   // Admin membuka percakapan -- nol-kan badge unread di monitoring

@@ -231,18 +231,31 @@ export class HrisController {
       throw new BadRequestException('Layanan WAHA tidak tersedia.');
     }
 
-    const liveSession = await wahaService.getSession(session.instanceName);
+    const liveSession =
+      typeof wahaService.getLiveStatus === 'function'
+        ? await wahaService.getLiveStatus(session.instanceName)
+        : await wahaService.getSession(session.instanceName);
     if (String(liveSession?.status || '').toUpperCase() !== 'WORKING') {
       throw new BadGatewayException(
         'Sesi WhatsApp Asisten sedang Offline. Hubungkan ulang di Pengaturan sebelum mengirim pesan.',
       );
     }
 
+    let sendRes: any;
     try {
-      await wahaService.sendText(session.instanceName, `${cleanPhone}@c.us`, text);
+      sendRes = await wahaService.sendText(
+        session.instanceName,
+        `${cleanPhone}@c.us`,
+        text,
+      );
     } catch {
       throw new BadGatewayException(
         'Gagal mengirim pesan ke WhatsApp melalui WAHA. Pastikan sesi Asisten terhubung.',
+      );
+    }
+    if (sendRes?.devGuarded) {
+      throw new BadGatewayException(
+        'Pengiriman diblokir oleh WAHA_DEV_TEST_PHONE (mode simulasi dev, pesan tidak dikirim ke WhatsApp).',
       );
     }
     const saved = this.hrisAssistant

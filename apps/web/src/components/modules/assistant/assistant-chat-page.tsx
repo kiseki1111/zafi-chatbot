@@ -248,6 +248,9 @@ export function AssistantChatPage() {
     }
   };
 
+  const assistantSessionNameRef = useRef<string | null>(null);
+  assistantSessionNameRef.current = assistantSession?.name ?? null;
+
   const sessionCheckRef = useRef({
     inFlight: false,
     stopped: false,
@@ -270,7 +273,32 @@ export function AssistantChatPage() {
 
     state.inFlight = true;
     state.lastCheckedAt = now;
+    const knownSessionName = assistantSessionNameRef.current;
     try {
+      if (!force && knownSessionName) {
+        const res = await fetch(
+          `/api/v1/waha/instances/${encodeURIComponent(knownSessionName)}/status?lightweight=1`,
+        );
+        if (res.status === 401 || res.status === 403) {
+          state.stopped = true;
+          markAssistantOffline();
+          return;
+        }
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const raw = await res.json();
+        state.consecutiveErrors = 0;
+        const payload = raw?.data ?? raw;
+        const isWorking =
+          String(payload?.status || "").toUpperCase() === "WORKING";
+        setAssistantSession({
+          name: payload?.name || knownSessionName,
+          status: isWorking ? "working" : "offline",
+        });
+        return;
+      }
+
       const tenantQuery = user?.tenantId ? `?tenantId=${user.tenantId}` : "";
       const res = await fetch(`/api/v1/waha/instances${tenantQuery}`);
       if (res.status === 401 || res.status === 403) {
@@ -563,7 +591,7 @@ export function AssistantChatPage() {
       const json = await res.json().catch(() => ({}));
       const data = json?.data ?? json;
 
-      if (!res.ok || data?.sent === false) {
+      if (!res.ok || data?.sent === false || data?.devGuarded) {
         throw new Error(data?.message || "Gagal mengirim pesan ke WhatsApp");
       }
 

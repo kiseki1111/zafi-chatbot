@@ -805,7 +805,7 @@ export class WahaService implements OnApplicationBootstrap {
         })
         .catch(() => null);
 
-      const mergedSessions = await Promise.all(
+      const rawMerged = await Promise.all(
         wahaSessions.map(async (ws) => {
           // ponytail: simpan nomor bersih tanpa suffix @c.us; jangan hapus phone lama saat sesi STOPPED/FAILED
           const storedPhone = ws.me?.id
@@ -816,6 +816,10 @@ export class WahaService implements OnApplicationBootstrap {
           let instance: any = await this.prisma.whatsappInstance.findUnique({
             where: { instanceName: ws.name },
           });
+          // Skip sesi tenant lain sebelum rekonsiliasi/statistik pesan bot
+          if (tenantId && (!instance || instance.tenantId !== tenantId)) {
+            return null;
+          }
           if (instance) {
             instance = await this.prisma.whatsappInstance.update({
               where: { instanceName: ws.name },
@@ -890,6 +894,10 @@ export class WahaService implements OnApplicationBootstrap {
         }),
       );
 
+      const mergedSessions = rawMerged.filter(
+        (s): s is NonNullable<typeof s> => Boolean(s),
+      );
+
       // Filter by tenantId if provided
       if (tenantId) {
         return mergedSessions.filter((s) => s.dbStats?.tenantId === tenantId);
@@ -899,6 +907,30 @@ export class WahaService implements OnApplicationBootstrap {
     } catch (error) {
       this.logger.error(`Failed to get sessions: ${error.message}`);
       throw error;
+    }
+  }
+
+  /** Cek status live WAHA ringan untuk satu sesi tanpa rekonsiliasi histori atau metrik pesan. */
+  async getLiveStatus(
+    sessionName: string,
+  ): Promise<{ name: string; status: string; wahaReachable: boolean }> {
+    try {
+      const response = await axios.get(
+        `${this.baseUrl}/api/sessions/${encodeURIComponent(sessionName)}`,
+        { headers: this.getHeaders(), timeout: 2000 },
+      );
+      const sanitized = this.sessionWithoutConfig(response.data);
+      return {
+        name: sanitized?.name || sessionName,
+        status: sanitized?.status || 'STOPPED',
+        wahaReachable: true,
+      };
+    } catch {
+      return {
+        name: sessionName,
+        status: 'OFFLINE',
+        wahaReachable: false,
+      };
     }
   }
 

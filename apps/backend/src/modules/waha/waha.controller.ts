@@ -13,6 +13,7 @@ import {
   ForbiddenException,
   BadRequestException,
   BadGatewayException,
+  InternalServerErrorException,
   Headers,
   Optional,
   UseGuards,
@@ -350,13 +351,34 @@ export class WahaController
             );
           }
 
-          const sentId = sendRes?.id?._serialized || sendRes?.id;
+          if (sendRes?.devGuarded) {
+            await this.prisma.message
+              .update({
+                where: { id: pMsg.id },
+                data: { status: 'ERROR' },
+              })
+              .catch(() => null);
+            continue;
+          }
+
+          const rawSentId = sendRes?.id?._serialized || sendRes?.id;
+          const sentId =
+            typeof rawSentId === 'string' && rawSentId ? rawSentId : undefined;
           try {
-            await this.prisma.message.update({
+            const confirmedRetry = await this.prisma.message.update({
               where: { id: pMsg.id },
               data: sentId
                 ? { wahaMessageId: sentId, status: 'SENT' }
                 : { status: 'SENT' },
+            });
+            ChatStreamService.getInstance()?.emit({
+              type: 'message',
+              data: {
+                conversationId: pMsg.conversationId,
+                instanceName: sessionName,
+                tenantId: pMsg.conversation?.contact?.tenantId || null,
+                message: confirmedRetry,
+              },
             });
           } catch (e: any) {
             if (e.code === 'P2002') {
@@ -436,15 +458,6 @@ export class WahaController
                 where: { id: conv.id },
                 data: { lastMessageAt: new Date() },
               });
-              ChatStreamService.getInstance()?.emit({
-                type: 'message',
-                data: {
-                  conversationId: conv.id,
-                  instanceName: conv.instanceName,
-                  tenantId: conv.contact?.tenantId || null,
-                  message: botMsg,
-                },
-              });
 
               try {
                 const sendRes = await this.wahaService.sendMessage(
@@ -452,6 +465,15 @@ export class WahaController
                   targetSender,
                   reply.text,
                 );
+                if (sendRes?.devGuarded) {
+                  await this.prisma.message
+                    .update({
+                      where: { id: botMsg.id },
+                      data: { status: 'ERROR' },
+                    })
+                    .catch(() => null);
+                  return;
+                }
                 const rawId = sendRes?.id?._serialized || sendRes?.id;
                 const sentId = typeof rawId === 'string' && rawId ? rawId : undefined;
                 try {
@@ -476,26 +498,19 @@ export class WahaController
                     await this.prisma.message
                       .delete({ where: { id: botMsg.id } })
                       .catch(() => null);
+                  } else {
+                    this.logger.error(
+                      `[Waha Recovery] Pesan ${botMsg.id} terkirim ke WAHA tetapi gagal update status SENT di DB: ${e?.message || e}`,
+                    );
                   }
                 }
               } catch (e: any) {
-                const retryMsg = await this.prisma.message
+                await this.prisma.message
                   .update({
                     where: { id: botMsg.id },
                     data: { status: 'PENDING_RETRY' },
                   })
                   .catch(() => null);
-                if (retryMsg) {
-                  ChatStreamService.getInstance()?.emit({
-                    type: 'message',
-                    data: {
-                      conversationId: conv.id,
-                      instanceName: conv.instanceName,
-                      tenantId: conv.contact?.tenantId || null,
-                      message: retryMsg,
-                    },
-                  });
-                }
               }
             }
           },
@@ -907,8 +922,15 @@ export class WahaController
 
   @Throttle({ default: { ttl: 60000, limit: 60 } })
   @Get('instances/:id/status')
-  async getInstanceStatus(@Param('id') id: string, @Req() req: any) {
+  async getInstanceStatus(
+    @Param('id') id: string,
+    @Query('lightweight') lightweight?: string,
+    @Req() req?: any,
+  ) {
     await this.ensureInstanceBelongsToUserTenant(id, req);
+    if (lightweight === '1' || lightweight === 'true') {
+      return this.wahaService.getLiveStatus(id);
+    }
     return this.wahaService.getSession(id);
   }
 
@@ -1084,15 +1106,26 @@ export class WahaController
       });
     }
 
+    if (result?.devGuarded) {
+      await this.prisma.message
+        .update({
+          where: { id: dbMsg.id },
+          data: { status: 'ERROR' },
+        })
+        .catch(() => null);
+      throw new BadGatewayException({
+        message:
+          'Pengiriman diblokir oleh WAHA_DEV_TEST_PHONE (mode simulasi dev, pesan tidak dikirim ke WhatsApp).',
+        devGuarded: true,
+        messageId: dbMsg.id,
+      });
+    }
+
     const rawId = result?.id?._serialized || result?.id;
     const wahaMessageId =
       typeof rawId === 'string' && rawId ? rawId : undefined;
 
-    let confirmedMsg: any = {
-      ...dbMsg,
-      status: 'SENT',
-      ...(wahaMessageId ? { wahaMessageId } : {}),
-    };
+    let confirmedMsg: any = null;
     try {
       confirmedMsg = await this.prisma.message.update({
         where: { id: dbMsg.id },
@@ -1109,7 +1142,22 @@ export class WahaController
         const existing = await this.prisma.message
           .findUnique?.({ where: { wahaMessageId } })
           .catch(() => null);
-        if (existing) confirmedMsg = existing;
+        if (existing) {
+          confirmedMsg = existing;
+        }
+      }
+      if (!confirmedMsg) {
+        this.logger.error(
+          `[WahaController] Pesan ${dbMsg.id} sudah terkirim ke WAHA (wahaMessageId=${wahaMessageId || '-'}) tetapi gagal menyimpan status SENT ke DB: ${e?.message || e}`,
+        );
+        throw new InternalServerErrorException({
+          message:
+            'Pesan sudah terkirim ke WhatsApp, tetapi gagal menyimpan status terkirim ke database. Jangan kirim ulang sebelum memeriksa riwayat.',
+          messageId: dbMsg.id,
+          ...(wahaMessageId ? { wahaMessageId } : {}),
+          sentViaWaha: true,
+          statusPersisted: false,
+        });
       }
     }
 
@@ -1843,17 +1891,6 @@ export class WahaController
                 data: { lastMessageAt: new Date() },
               });
 
-              // Broadcast SSE bot reply to dashboard (status PENDING sampai WAHA sukses)
-              ChatStreamService.getInstance()?.emit({
-                type: 'message',
-                data: {
-                  conversationId: targetConversationId,
-                  instanceName: sessionName,
-                  tenantId: sessionTenantId || null,
-                  message: botMsg,
-                },
-              });
-
               return botMsg;
             } catch (e) {
               this.logger.warn(`Failed to save bot reply: ${e.message}`);
@@ -1865,6 +1902,15 @@ export class WahaController
           // Jika update wahaMessageId bentrok (P2002), hapus row sementara agar tidak dobel.
           const linkSentMessage = async (savedId: string, sendRes: any) => {
             if (!savedId) return;
+            if (sendRes?.devGuarded) {
+              await this.prisma.message
+                .update({
+                  where: { id: savedId },
+                  data: { status: 'ERROR' },
+                })
+                .catch(() => null);
+              return;
+            }
             const rawId = sendRes?.id?._serialized || sendRes?.id;
             const wahaMessageId =
               typeof rawId === 'string' && rawId ? rawId : undefined;
@@ -1890,29 +1936,22 @@ export class WahaController
                 await this.prisma.message
                   .delete({ where: { id: savedId } })
                   .catch(() => null);
+              } else {
+                this.logger.error(
+                  `[WahaController] Balasan bot ${savedId} sudah terkirim ke WAHA tetapi gagal update status SENT di DB: ${e?.message || e}`,
+                );
               }
             }
           };
 
           const markReplyPendingRetry = async (savedId?: string) => {
             if (!savedId) return;
-            const retryMsg = await this.prisma.message
+            await this.prisma.message
               .update({
                 where: { id: savedId },
                 data: { status: 'PENDING_RETRY' },
               })
               .catch(() => null);
-            if (retryMsg) {
-              ChatStreamService.getInstance()?.emit({
-                type: 'message',
-                data: {
-                  conversationId: retryMsg.conversationId,
-                  instanceName: sessionName,
-                  tenantId: sessionTenantId || null,
-                  message: retryMsg,
-                },
-              });
-            }
           };
 
           const incomingMessage: IncomingMessage = {
@@ -2317,11 +2356,22 @@ export class WahaController
                 handled?: boolean;
                 reply?: string;
                 deferredBotPersist?: boolean;
+                deferredUserText?: string;
                 toolCalls?: any[];
               }) => {
                 if (!res.handled || !res.reply) return false;
                 try {
-                  await this.wahaService.sendText(sessionName, sender, res.reply);
+                  const sendRes = await this.wahaService.sendText(
+                    sessionName,
+                    sender,
+                    res.reply,
+                  );
+                  if (sendRes?.devGuarded) {
+                    this.logger.warn(
+                      `[WahaController] Balasan Asisten HRD diblokir WAHA_DEV_TEST_PHONE (devGuarded) session=${sessionName}`,
+                    );
+                    return false;
+                  }
                   this.logger.log(
                     `[WahaController] Balasan Asisten HRD terkirim session=${sessionName} sender=${sender} replyLen=${res.reply.length}`,
                   );
@@ -2332,6 +2382,7 @@ export class WahaController
                       res.reply,
                       'whatsapp',
                       res.toolCalls,
+                      res.deferredUserText,
                     );
                   }
                   return true;

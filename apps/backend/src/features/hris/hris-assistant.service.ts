@@ -25,6 +25,7 @@ export interface HrisAssistantReply {
   userMessageId?: string;
   botMessageId?: string;
   deferredBotPersist?: boolean;
+  deferredUserText?: string;
   employee?: {
     nik: string;
     name: string;
@@ -208,6 +209,7 @@ export class HrisAssistantService {
     reply: string,
     source: 'whatsapp' | 'dashboard' = 'whatsapp',
     toolCalls?: HrisAssistantToolCall[],
+    userText?: string,
   ) {
     const id = await this.persistAndEmit(
       tenantId,
@@ -217,6 +219,16 @@ export class HrisAssistantService {
       source,
       toolCalls,
     );
+    if (userText) {
+      const canonical = this.canonicalPhone(phone) || phone;
+      const memKey = `${tenantId}:${canonical}`;
+      const history = this.getHistory(memKey);
+      this.saveHistory(memKey, [
+        ...history,
+        { role: 'user', content: userText },
+        { role: 'assistant', content: reply },
+      ]);
+    }
     return { id, phone: this.canonicalPhone(phone) || phone, content: reply };
   }
 
@@ -657,11 +669,13 @@ export class HrisAssistantService {
       finalReply = 'Maaf, saya belum bisa menemukan jawaban dari data HRIS saat ini.';
     }
 
-    this.saveHistory(memKey, [
-      ...history,
-      { role: 'user', content: text },
-      { role: 'assistant', content: finalReply },
-    ]);
+    if (!options?.skipBotPersist) {
+      this.saveHistory(memKey, [
+        ...history,
+        { role: 'user', content: text },
+        { role: 'assistant', content: finalReply },
+      ]);
+    }
 
     const botMessageId = options?.skipBotPersist
       ? undefined
@@ -686,7 +700,9 @@ export class HrisAssistantService {
       employee,
       userMessageId,
       botMessageId,
-      ...(options?.skipBotPersist ? { deferredBotPersist: true } : {}),
+      ...(options?.skipBotPersist
+        ? { deferredBotPersist: true, deferredUserText: text }
+        : {}),
     };
   }
 
