@@ -205,6 +205,30 @@ export const DEFAULT_TOPUP_CATALOG = [
   { key: "ADDON_PROJECT", category: "addon", name: "Setup Proyek Tambahan", projects: 1, price: 500000, desc: "+1 slot proyek siteplan" },
 ];
 
+function AccountSourceBadge({ authSource }: { authSource?: string | null }) {
+  const sourceMap: Record<string, { label: string; className: string }> = {
+    CONSOLE: {
+      label: "Console",
+      className: "border-blue-300 bg-blue-50 text-blue-800 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-200",
+    },
+    LEGACY_LOCAL: {
+      label: "Database Chatbot",
+      className: "border-slate-300 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200",
+    },
+    LOCAL_BYPASS: {
+      label: "Database Chatbot · lokal khusus",
+      className: "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200",
+    },
+  };
+  const source = sourceMap[authSource ?? ""];
+
+  return (
+    <Badge variant="outline" className={`text-[10px] ${source?.className || ""}`}>
+      {source?.label || "Belum diketahui"}
+    </Badge>
+  );
+}
+
 function TenantReadOnlyPreviewDialog({
   previewTarget,
   onClose,
@@ -313,6 +337,10 @@ function TenantReadOnlyPreviewDialog({
                     <span className="font-semibold text-foreground">
                       {ROLE_LABELS[previewRole] || user.role || "manager"}
                     </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span>Sumber akun:</span>
+                    <AccountSourceBadge authSource={user.authSource} />
                   </div>
                   <div className="flex justify-between gap-2">
                     <span>Status:</span>
@@ -1169,6 +1197,7 @@ export function ClientsPage() {
                         <th className="p-3.5">Nama Pengguna</th>
                         <th className="p-3.5">Email Login</th>
                         <th className="p-3.5">Peran / Role</th>
+                        <th className="p-3.5">Sumber Akun</th>
                         <th className="p-3.5">Hak Akses Menu Akun</th>
                         <th className="p-3.5">Status</th>
                         <th className="p-3.5">Dibuat</th>
@@ -1198,6 +1227,9 @@ export function ClientsPage() {
                               >
                                 {u.role}
                               </Badge>
+                            </td>
+                            <td className="p-3.5">
+                              <AccountSourceBadge authSource={u.authSource} />
                             </td>
                             <td className="p-3.5">
                               <div className="flex flex-wrap gap-1 max-w-xs">

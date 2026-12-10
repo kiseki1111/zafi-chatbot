@@ -38,6 +38,7 @@ describe('TenantService', () => {
 
   const mockPrisma = {
     tenant: {
+      findMany: jest.fn(),
       findUnique: jest.fn(),
       findFirst: jest.fn(),
       update: jest.fn(),
@@ -102,6 +103,48 @@ describe('TenantService', () => {
 
   it('harus terdefinisi', () => {
     expect(service).toBeDefined();
+  });
+
+  it('mengembalikan sumber autentikasi akun pada daftar dan detail klien Superadmin', async () => {
+    const user = {
+      id: 'user-console',
+      authSource: AuthSource.CONSOLE,
+    };
+    const tenant = {
+      id: 'tenant-1',
+      metadata: {},
+      users: [user],
+    };
+    mockPrisma.tenant.findMany.mockResolvedValue([tenant]);
+    mockPrisma.tenant.findUnique.mockResolvedValue(tenant);
+    const quotaSpy = jest
+      .spyOn(service, 'getTenantQuota')
+      .mockResolvedValue({} as any);
+
+    const listed = await service.listAllClients();
+    expect(listed[0].users[0].authSource).toBe(AuthSource.CONSOLE);
+    expect(mockPrisma.tenant.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        include: expect.objectContaining({
+          users: expect.objectContaining({
+            select: expect.objectContaining({ authSource: true }),
+          }),
+        }),
+      }),
+    );
+
+    const detail = await service.getClientDetail('tenant-1');
+    expect(detail.users[0].authSource).toBe(AuthSource.CONSOLE);
+    expect(mockPrisma.tenant.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({
+        include: expect.objectContaining({
+          users: expect.objectContaining({
+            select: expect.objectContaining({ authSource: true }),
+          }),
+        }),
+      }),
+    );
+    quotaSpy.mockRestore();
   });
 
   describe('getTenantQuota', () => {

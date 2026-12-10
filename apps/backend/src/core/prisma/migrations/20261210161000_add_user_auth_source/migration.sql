@@ -12,4 +12,4 @@ ALTER TABLE "users"
 UPDATE "users"
 SET "auth_source" = 'CONSOLE'
 WHERE COALESCE("password", '') = ''
-  AND "auth_source" <> 'CONSOLE';
+  AND "auth_source" = 'LEGACY_LOCAL';

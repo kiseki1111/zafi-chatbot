@@ -23,6 +23,9 @@ fi
 
 echo "==> Menggunakan Prisma Schema di: $SCHEMA_PATH"
 
+SCHEMA_DIR=$(dirname "$SCHEMA_PATH")
+AUTH_SOURCE_MIGRATION="$SCHEMA_DIR/migrations/20261210161000_add_user_auth_source/migration.sql"
+
 # 1. Retry loop untuk menghubungkan ke database dan push schema (tabel & kolom baru otomatis dibuat)
 if [ "$SKIP_DB_PUSH" = "true" ]; then
   echo "==> [Info] SKIP_DB_PUSH=true, melewati prisma db push untuk mempercepat boot time."
@@ -54,6 +57,13 @@ else
     echo "==> [Warning] prisma db push belum berhasil setelah $MAX_RETRIES percobaan. Aplikasi tetap melanjutkan boot..."
   fi
 fi
+
+# 1b. Backfill sumber auth idempotently, termasuk saat schema push sengaja dilewati.
+if [ ! -f "$AUTH_SOURCE_MIGRATION" ]; then
+  echo "ERROR: Migrasi sumber auth tidak ditemukan: $AUTH_SOURCE_MIGRATION"
+  exit 1
+fi
+npx prisma db execute --schema="$SCHEMA_PATH" --file="$AUTH_SOURCE_MIGRATION"
 
 # 2. Generate Prisma Client hanya jika belum ada di image (menghemat 5-8 detik saat reboot)
 if [ ! -d "node_modules/.prisma/client" ] && [ ! -d "apps/backend/node_modules/.prisma/client" ]; then
