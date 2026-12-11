@@ -130,6 +130,53 @@ describe('OmnichannelQueueService - Aggressive Retry Strategy (100x, 30min max)'
   });
 
   describe('Persisted inbound claim', () => {
+    it('deduplicates recovery scans while an inbound message waits in the bot FIFO', async () => {
+      let finishFirstTask!: (value: any) => void;
+      mockCsService.handleMessage
+        .mockImplementationOnce(
+          () => new Promise((resolve) => { finishFirstTask = resolve; }),
+        )
+        .mockResolvedValueOnce({ text: 'Second reply' });
+      mockPrismaService.message.updateMany.mockResolvedValue({ count: 1 });
+
+      service.enqueue(
+        makeMessage({
+          senderId: '628111@c.us',
+          text: 'First message',
+        }),
+      );
+      await advance(DEBOUNCE_MS);
+      expect(mockCsService.handleMessage).toHaveBeenCalledTimes(1);
+
+      const secondMessage = makeMessage({
+        senderId: '628222@c.us',
+        text: 'Recovered message',
+        inboundMessages: [{ id: 'inbound-recovered', text: 'Recovered message' }],
+      });
+      service.enqueue(secondMessage);
+      await advance(DEBOUNCE_MS); // It is flushed behind the active first task.
+      service.enqueue({ ...secondMessage }); // The 30-second recovery scan sees it again.
+      await advance(DEBOUNCE_MS);
+
+      expect(mockCsService.handleMessage).toHaveBeenCalledTimes(1);
+
+      finishFirstTask({ text: 'First reply' });
+      await advance(0);
+      await advance(0);
+
+      expect(mockCsService.handleMessage).toHaveBeenCalledTimes(2);
+      expect(mockCsService.handleMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ text: 'Recovered message' }),
+      );
+      expect(
+        mockPrismaService.message.updateMany.mock.calls.filter(
+          ([input]) =>
+            input.where?.id === 'inbound-recovered' &&
+            input.where?.processingState === 'QUEUED',
+        ),
+      ).toHaveLength(1); // the repeated recovery scan did not enqueue another claim
+    });
+
     it('does not process a message another API replica already claimed', async () => {
       mockPrismaService.message.updateMany.mockResolvedValueOnce({ count: 0 });
       service.enqueue(

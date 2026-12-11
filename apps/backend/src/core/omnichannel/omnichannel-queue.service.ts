@@ -32,6 +32,10 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
   // Chatbot yang berbeda berjalan paralel tanpa saling memblokir.
   private botQueues = new Map<string, IncomingMessage[]>();
   private activeProcessingBots = new Set<string>();
+  // Recovery runs on every API replica. Keep durable inbound IDs tracked while
+  // buffered, queued, processing, or waiting for retry so the same DB row is
+  // not appended to this process's FIFO repeatedly.
+  private pendingInboundMessageIds = new Set<string>();
 
   // ponytail: tracking retry timestamp untuk 30 menit max timeout strategy
   private taskStartTimes = new Map<string, number>();
@@ -60,7 +64,25 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
   }
 
   enqueue(message: IncomingMessage) {
-    const { senderId, text, sessionName, provider } = message;
+    const queuedMessage = { ...message };
+    const originalInboundMessages = queuedMessage.inboundMessages || [];
+    if (originalInboundMessages.length) {
+      const freshInboundMessages = originalInboundMessages.filter((inbound) => {
+        if (this.pendingInboundMessageIds.has(inbound.id)) return false;
+        this.pendingInboundMessageIds.add(inbound.id);
+        return true;
+      });
+      if (!freshInboundMessages.length) return;
+      if (freshInboundMessages.length !== originalInboundMessages.length) {
+        queuedMessage.inboundMessages = freshInboundMessages;
+        queuedMessage.text = freshInboundMessages
+          .map((inbound) => inbound.text)
+          .filter(Boolean)
+          .join('\n');
+      }
+    }
+
+    const { senderId, text, sessionName, provider } = queuedMessage;
     const botKey = sessionName || provider || 'default_bot';
     const customerKey = `${botKey}_${senderId}`;
 
@@ -71,7 +93,7 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
       existing.message.text = existing.texts.join('\n'); // Gabungkan chat beruntun
       existing.message.inboundMessages = [
         ...(existing.message.inboundMessages || []),
-        ...(message.inboundMessages || []),
+        ...(queuedMessage.inboundMessages || []),
       ];
 
       existing.timer = setTimeout(() => {
@@ -80,7 +102,7 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
     } else {
       this.messageBuffer.set(customerKey, {
         texts: [text],
-        message: { ...message },
+        message: queuedMessage,
         timer: setTimeout(() => {
           this.flushCustomerBuffer(customerKey, botKey);
         }, 10000),
@@ -161,11 +183,23 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
 
         let isResponseHandled = false;
         let responseGenerated = false;
+        let retryScheduled = false;
         const taskKey = `${botKey}:${task.senderId}`;
         let heartbeat: NodeJS.Timeout | undefined;
+        const queuedInboundIds = new Set(
+          task.inboundMessages?.map((inbound) => inbound.id) || [],
+        );
         try {
           if (!(await this.claimInboundMessages(task))) {
             continue;
+          }
+          const claimedInboundIds = new Set(
+            task.inboundMessages?.map((inbound) => inbound.id) || [],
+          );
+          for (const id of queuedInboundIds) {
+            if (!claimedInboundIds.has(id)) {
+              this.pendingInboundMessageIds.delete(id);
+            }
           }
           if (task.inboundMessages?.length) {
             heartbeat = setInterval(() => {
@@ -292,6 +326,7 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
             // Random jitter ±10% untuk mencegah thundering herd
             const jitter = baseDelay * 0.1 * (Math.random() - 0.5);
             const delayMs = Math.max(1000, Math.min(baseDelay + jitter, 60000));
+            retryScheduled = true;
 
             this.logger.warn(
               `[Omnichannel Aggressive-Retry] Pesan ${task.senderId} di-retry (Attempt ${retryCount + 1}/${maxRetries}) dalam ${delayMs}ms. Durasi elapsed: ${Math.round(elapsedMs / 1000)}s/${Math.round(this.MAX_RETRY_DURATION_MS / 1000)}s...`,
@@ -343,6 +378,11 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
           }
         } finally {
           if (heartbeat) clearInterval(heartbeat);
+          if (!retryScheduled) {
+            for (const inbound of task.inboundMessages || []) {
+              this.pendingInboundMessageIds.delete(inbound.id);
+            }
+          }
         }
       }
     } finally {
