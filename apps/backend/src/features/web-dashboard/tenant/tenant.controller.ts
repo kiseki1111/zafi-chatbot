@@ -21,6 +21,8 @@ import * as fs from 'fs';
 import { TenantService } from './tenant.service';
 import { OnboardingDto } from './dto/onboarding.dto';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
+import { Throttle } from '@nestjs/throttler';
+import { UploadReservation } from '../../../common/upload-quota';
 
 @UseGuards(JwtAuthGuard)
 @Controller('api/v1/tenant')
@@ -208,6 +210,7 @@ export class TenantController {
 
   // ponytail: endpoint upload media khusus produk — terisolasi dari availability/siteplan
   @Post(':userId/products/upload')
+  @Throttle({ default: { ttl: 60000, limit: 3 } })
   @UseInterceptors(
     FileInterceptor('file', {
       storage: diskStorage({
@@ -263,23 +266,35 @@ export class TenantController {
       file.mimetype.startsWith('video/') ||
       /\.(mov|mp4|mkv|avi|webm)$/i.test(file.originalname);
 
-    await this.tenantService.verifyProductMediaUpload(targetId, isVideo);
+    let reservation: UploadReservation | null = null;
+    try {
+      await this.tenantService.verifyProductMediaUpload(targetId, isVideo);
+      reservation = await this.tenantService.reserveProductMediaUpload(
+        targetId,
+        file.path,
+        file.size,
+      );
 
-    const host = req.get('host') || 'localhost:3000';
-    const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'http';
-    const baseUrl = process.env.PUBLIC_URL || `${protocol}://${host}`;
-    const relativeUrl = `/uploads/${file.filename}`;
+      const host = req.get('host') || 'localhost:3000';
+      const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+      const baseUrl = process.env.PUBLIC_URL || `${protocol}://${host}`;
+      const relativeUrl = `/uploads/${file.filename}`;
 
-    return {
-      url: relativeUrl,
-      fullUrl: `${baseUrl}${relativeUrl}`,
-      filename: file.filename,
-      originalName: file.originalname,
-      mimetype: isVideo ? 'video/mp4' : file.mimetype,
-      size: file.size,
-      mediaType: isVideo ? 'video' : 'image',
-      canPlayNative: isVideo ? file.size <= 16 * 1024 * 1024 : true,
-    };
+      return {
+        url: relativeUrl,
+        fullUrl: `${baseUrl}${relativeUrl}`,
+        filename: file.filename,
+        originalName: file.originalname,
+        mimetype: isVideo ? 'video/mp4' : file.mimetype,
+        size: file.size,
+        mediaType: isVideo ? 'video' : 'image',
+        canPlayNative: isVideo ? file.size <= 16 * 1024 * 1024 : true,
+      };
+    } catch (error) {
+      if (file.path && fs.existsSync(file.path)) fs.unlinkSync(file.path);
+      await this.tenantService.releaseProductMediaUpload(reservation).catch(() => null);
+      throw error;
+    }
   }
 
   @Get(':userId/knowledge')

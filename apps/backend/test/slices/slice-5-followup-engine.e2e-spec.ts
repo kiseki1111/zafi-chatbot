@@ -238,12 +238,17 @@ describe('Potongan 5: Automated Follow-Up Engine (Boundary & Anti-Duplicate Test
         '62855555555',
         expect.stringContaining('Halo'),
       );
-      expect(context.mockPrisma.followUp.create).toHaveBeenCalledWith({
-        data: {
-          contactId: 'contact-1',
-          instanceName: 'session-wa',
-        },
-      });
+      expect(context.mockPrisma.followUp.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            contactId: 'contact-1',
+            instanceName: 'session-wa',
+            status: 'SENDING',
+            followedUpAt: new Date(0),
+            leaseExpiresAt: expect.any(Date),
+          }),
+        }),
+      );
     });
 
     it('Ketahanan jika pengiriman WAHA gagal: Server mencatat error tanpa melempar HTTP 500 (201)', async () => {

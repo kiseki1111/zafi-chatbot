@@ -8,6 +8,12 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { PrismaService } from '../../core/prisma/prisma.service';
 import { resolveTenantCapacity } from '../../features/web-dashboard/tenant/tenant.service';
+import {
+  assertUploadDiskReserve,
+  reserveTenantUploadBytes,
+  releaseTenantUploadBytes,
+  UploadReservation,
+} from '../../common/upload-quota';
 
 const sharp = require('sharp');
 
@@ -16,6 +22,15 @@ export class AvailabilityService {
   private readonly logger = new Logger(AvailabilityService.name);
 
   constructor(public readonly prisma: PrismaService) {}
+
+  async reserveUploadedMedia(tenantId: string | undefined, filePath: string, size: number) {
+    assertUploadDiskReserve(filePath);
+    return reserveTenantUploadBytes(this.prisma, tenantId, size);
+  }
+
+  async releaseUploadedMedia(reservation: UploadReservation | null) {
+    return releaseTenantUploadBytes(this.prisma, reservation);
+  }
 
   async getGroups(tenantId: string) {
     try {

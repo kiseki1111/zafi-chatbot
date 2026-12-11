@@ -28,6 +28,7 @@ describe('OmnichannelQueueService - Aggressive Retry Strategy (100x, 30min max)'
     },
     message: {
       count: jest.fn(),
+      updateMany: jest.fn(),
     },
   };
 
@@ -125,6 +126,52 @@ describe('OmnichannelQueueService - Aggressive Retry Strategy (100x, 30min max)'
         expect.objectContaining({ text: 'Message 1\nMessage 2' }),
       );
       expect(replyCallback).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('Persisted inbound claim', () => {
+    it('does not process a message another API replica already claimed', async () => {
+      mockPrismaService.message.updateMany.mockResolvedValueOnce({ count: 0 });
+      service.enqueue(
+        makeMessage({ inboundMessages: [{ id: 'inbound-1', text: 'Hello' }] }),
+      );
+
+      await advance(DEBOUNCE_MS);
+
+      expect(mockPrismaService.message.updateMany).toHaveBeenCalledWith({
+        where: { id: 'inbound-1', processingState: 'QUEUED' },
+        data: { processingState: 'PROCESSING', processingUpdatedAt: expect.any(Date) },
+      });
+      expect(mockCsService.handleMessage).not.toHaveBeenCalled();
+    });
+
+    it('updates the durable claim to completed after the reply callback succeeds', async () => {
+      mockPrismaService.message.updateMany.mockResolvedValue({ count: 1 });
+      mockCsService.handleMessage.mockResolvedValue({ text: 'Answer' });
+      const task = makeMessage({
+        inboundMessages: [{ id: 'inbound-2', text: 'Hello' }],
+      });
+
+      service.enqueue(task);
+      await advance(DEBOUNCE_MS);
+
+      expect(mockCsService.handleMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ text: 'Hello' }),
+      );
+      expect(mockPrismaService.message.updateMany).toHaveBeenNthCalledWith(2, {
+        where: {
+          id: { in: ['inbound-2'] },
+          processingState: { in: ['PROCESSING', 'REPLY_STARTED'] },
+        },
+        data: { processingState: 'REPLY_STARTED', processingUpdatedAt: expect.any(Date) },
+      });
+      expect(mockPrismaService.message.updateMany).toHaveBeenLastCalledWith({
+        where: {
+          id: { in: ['inbound-2'] },
+          processingState: { in: ['PROCESSING', 'REPLY_STARTED'] },
+        },
+        data: { processingState: 'COMPLETED', processingUpdatedAt: expect.any(Date) },
+      });
     });
   });
 
@@ -428,6 +475,23 @@ describe('OmnichannelQueueService - Aggressive Retry Strategy (100x, 30min max)'
       expect(replyCallback).toHaveBeenCalledWith(
         expect.objectContaining({ text: 'Delayed response' }),
       );
+    });
+
+    it('does not retry while the original AI operation is still pending', async () => {
+      let resolveOperation!: (value: any) => void;
+      mockCsService.handleMessage.mockImplementation(
+        () => new Promise((resolve) => { resolveOperation = resolve; }),
+      );
+      const replyCallback = jest.fn();
+      service.enqueue(makeMessage({ replyCallback }));
+
+      await advance(DEBOUNCE_MS);
+      await advance(130_000);
+      expect(mockCsService.handleMessage).toHaveBeenCalledTimes(1);
+
+      resolveOperation({ text: 'Delayed response', images: [], videos: [] });
+      await advance(0);
+      expect(replyCallback).toHaveBeenCalledTimes(1);
     });
   });
 

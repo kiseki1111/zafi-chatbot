@@ -10,6 +10,12 @@ import { PrismaService } from '../../../core/prisma/prisma.service';
 import { OnboardingDto } from './dto/onboarding.dto';
 import { DataAgentService } from '../../knowledge-ingest/data-agent.service';
 import { defaultEnabledMenus } from './tenant-menus';
+import {
+  assertUploadDiskReserve,
+  reserveTenantUploadBytes,
+  releaseTenantUploadBytes,
+  UploadReservation,
+} from '../../../common/upload-quota';
 
 export interface PlanTierConfig {
   key: string;
@@ -504,6 +510,19 @@ export class TenantService {
     private readonly prisma: PrismaService,
     private readonly dataAgentService: DataAgentService,
   ) {}
+
+  async reserveProductMediaUpload(
+    tenantId: string,
+    filePath: string,
+    size: number,
+  ) {
+    assertUploadDiskReserve(filePath);
+    return reserveTenantUploadBytes(this.prisma, tenantId, size);
+  }
+
+  async releaseProductMediaUpload(reservation: UploadReservation | null) {
+    return releaseTenantUploadBytes(this.prisma, reservation);
+  }
 
   async getTenantQuota(tenantId: string, preloadedTenant?: any) {
     let tenant =

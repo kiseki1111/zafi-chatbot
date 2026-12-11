@@ -36,6 +36,7 @@ temp_screenshots/
 apps/image/
 uploads/
 **/uploads/
+uploads-private/
 
 # IDEs and editors
 /.idea
@@ -86,6 +87,7 @@ database-backup.sql
 /apps/backend/*.json
 /apps/web/*.json
 *.sql
+!apps/backend/src/core/prisma/migrations/**/migration.sql
 !package.json
 !package-lock.json
 !tsconfig*.json

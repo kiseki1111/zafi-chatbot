@@ -14,6 +14,7 @@ services:
       WHATSAPP_API_KEY: ${WHATSAPP_API_KEY:-${WAHA_API_KEY}}
     volumes:
       - ./uploads:/app/uploads
+      - ./uploads-private:/app/uploads-private
     ports:
       - "3030:3030"
     networks:

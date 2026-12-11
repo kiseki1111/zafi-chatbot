@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - subs/main
     paths:
       - "apps/backend/**"
       - "apps/web/**"
@@ -18,7 +19,26 @@ permissions:
   packages: write
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: npm install --include=dev --legacy-peer-deps
+      - name: Generate Prisma client
+        run: npm run prisma:generate -w rbac-service
+      - name: Backend unit tests
+        run: npm test -w rbac-service
+      - name: Backend E2E tests
+        run: npm run test:e2e -w rbac-service
+      - name: Frontend production build and typecheck
+        run: npm run build -w nextjs_tailwind_shadcn_ts
+
   build:
+    needs: verify
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -65,10 +85,16 @@ jobs:
     steps:
       - name: Trigger Coolify Deployment
         env:
-          COOLIFY_URL: ${{ secrets.COOLIFY_WEBHOOK_URL || 'https://coolify.zafii.tech/api/v1/deploy?uuid=hqcqrwm4b5gxzbvrwrw3g73m' }}
+          COOLIFY_URL: ${{ secrets.COOLIFY_WEBHOOK_URL }}
           COOLIFY_BACKEND_URL: ${{ secrets.COOLIFY_BACKEND_WEBHOOK_URL }}
           COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN || secrets.COOLIFY_API_TOKEN }}
+          PRODUCTION_HEALTHCHECK_URLS: ${{ vars.PRODUCTION_HEALTHCHECK_URLS }}
         run: |
+          set -euo pipefail
+          if [ -z "$PRODUCTION_HEALTHCHECK_URLS" ]; then
+            echo "PRODUCTION_HEALTHCHECK_URLS must list comma-separated production health URLs."
+            exit 1
+          fi
           echo "=========================================================="
           echo " [DEPLOY TRIGGER] Menghubungi Webhook Coolify..."
           echo "=========================================================="
@@ -85,7 +111,7 @@ jobs:
           if [ -n "$COOLIFY_URL" ]; then URL_LIST+=("$COOLIFY_URL"); fi
           if [ -n "$COOLIFY_BACKEND_URL" ]; then URL_LIST+=("$COOLIFY_BACKEND_URL"); fi
 
-          SUCCESS_COUNT=0
+          FAILURE_COUNT=0
           for RAW_URL in "${URL_LIST[@]}"; do
             TARGET_URL=$(echo "$RAW_URL" | sed 's/force=false/force=true/g')
             if [[ "$TARGET_URL" != *"force=true"* ]]; then
@@ -97,30 +123,49 @@ jobs:
             fi
 
             echo ""
-            echo "--> Memanggil Target Webhook: $TARGET_URL"
-            HTTP_RESPONSE=$(curl -s -w "\nHTTP_STATUS:%{http_code}" "${AUTH_HEADER[@]}" -X POST "$TARGET_URL" || true)
-            HTTP_BODY=$(echo "$HTTP_RESPONSE" | sed -e '$d')
-            HTTP_STATUS=$(echo "$HTTP_RESPONSE" | tail -n1 | sed -e 's/HTTP_STATUS://')
+            echo "--> Memanggil target webhook Coolify (URL disembunyikan)"
+            HTTP_STATUS=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 30 "${AUTH_HEADER[@]}" -X POST "$TARGET_URL" || true)
 
             echo "    [HTTP Status] : $HTTP_STATUS"
-            echo "    [Response]    : $HTTP_BODY"
-
             if [ "$HTTP_STATUS" -ge 200 ] && [ "$HTTP_STATUS" -lt 300 ]; then
               echo "    ✓ SUKSES: Coolify telah menerima sinyal deploy!"
-              SUCCESS_COUNT=$((SUCCESS_COUNT+1))
             elif [ "$HTTP_STATUS" -eq 401 ]; then
+              FAILURE_COUNT=$((FAILURE_COUNT+1))
               echo "    ❌ ERROR 401 (Unauthenticated): Coolify membutuhkan API Token."
               echo "       Cara mengatasi: Buka Coolify -> Keys & Tokens -> API Tokens, buat token baru,"
               echo "       lalu masukkan ke GitHub Repository Secrets dengan nama 'COOLIFY_TOKEN'."
             else
+              FAILURE_COUNT=$((FAILURE_COUNT+1))
               echo "    ⚠ PERINGATAN: Coolify merespons dengan HTTP $HTTP_STATUS"
             fi
           done
 
-          if [ "$SUCCESS_COUNT" -eq 0 ]; then
+          if [ "$FAILURE_COUNT" -gt 0 ] || [ "${#URL_LIST[@]}" -eq 0 ]; then
             echo ""
             echo "=========================================================="
             echo "❌ Peringatan: Tidak ada webhook Coolify yang berhasil dipicu!"
             echo "   Pastikan Webhook URL benar dan COOLIFY_TOKEN sudah ditambahkan."
             echo "=========================================================="
+            exit 1
+          fi
+
+          IFS=',' read -ra HEALTH_URL_LIST <<< "$PRODUCTION_HEALTHCHECK_URLS"
+          if [ "${#HEALTH_URL_LIST[@]}" -eq 0 ]; then
+            echo "No production health check URL was configured."
+            exit 1
+          fi
+          HEALTH_CHECK_COUNT=0
+          for RAW_HEALTH_URL in "${HEALTH_URL_LIST[@]}"; do
+            HEALTH_URL=$(echo "$RAW_HEALTH_URL" | xargs)
+            if [ -z "$HEALTH_URL" ]; then continue; fi
+            echo "Checking deployed service health endpoint $((HEALTH_CHECK_COUNT+1))"
+            if ! curl --fail --silent --show-error --retry 12 --retry-delay 10 --retry-all-errors --max-time 15 "$HEALTH_URL" -o /dev/null; then
+              echo "Health check failed for endpoint $((HEALTH_CHECK_COUNT+1))"
+              exit 1
+            fi
+            HEALTH_CHECK_COUNT=$((HEALTH_CHECK_COUNT+1))
+          done
+          if [ "$HEALTH_CHECK_COUNT" -eq 0 ]; then
+            echo "No non-empty production health check URL was provided."
+            exit 1
           fi

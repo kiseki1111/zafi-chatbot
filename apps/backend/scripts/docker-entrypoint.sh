@@ -24,7 +24,6 @@ fi
 echo "==> Menggunakan Prisma Schema di: $SCHEMA_PATH"
 
 SCHEMA_DIR=$(dirname "$SCHEMA_PATH")
-AUTH_SOURCE_MIGRATION="$SCHEMA_DIR/migrations/20261210161000_add_user_auth_source/migration.sql"
 
 # 1. Retry loop untuk menghubungkan ke database dan push schema (tabel & kolom baru otomatis dibuat)
 if [ "$SKIP_DB_PUSH" = "true" ]; then
@@ -58,12 +57,20 @@ else
   fi
 fi
 
-# 1b. Backfill sumber auth idempotently, termasuk saat schema push sengaja dilewati.
-if [ ! -f "$AUTH_SOURCE_MIGRATION" ]; then
-  echo "ERROR: Migrasi sumber auth tidak ditemukan: $AUTH_SOURCE_MIGRATION"
-  exit 1
-fi
-npx prisma db execute --schema="$SCHEMA_PATH" --file="$AUTH_SOURCE_MIGRATION"
+# 1b. Apply idempotent data/claim migrations even when schema push is skipped.
+for MIGRATION_NAME in \
+  20261210161000_add_user_auth_source \
+  20261211103000_add_inbound_processing_state \
+  20261211110000_add_followup_claims \
+  20261211113000_add_monthly_upload_usage
+do
+  MIGRATION_FILE="$SCHEMA_DIR/migrations/$MIGRATION_NAME/migration.sql"
+  if [ ! -f "$MIGRATION_FILE" ]; then
+    echo "ERROR: Required migration not found: $MIGRATION_FILE"
+    exit 1
+  fi
+  npx prisma db execute --schema="$SCHEMA_PATH" --file="$MIGRATION_FILE"
+done
 
 # 2. Generate Prisma Client hanya jika belum ada di image (menghemat 5-8 detik saat reboot)
 if [ ! -d "node_modules/.prisma/client" ] && [ ! -d "apps/backend/node_modules/.prisma/client" ]; then

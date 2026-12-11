@@ -16,7 +16,7 @@ import {
   UseGuards,
   Logger,
 } from '@nestjs/common';
-import { SkipThrottle } from '@nestjs/throttler';
+import { SkipThrottle, Throttle } from '@nestjs/throttler';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
 import { extname, join } from 'path';
@@ -27,6 +27,7 @@ import { AvailabilityService } from './availability.service';
 import { Public } from '../../common/decorators/public.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { isFeatureAllowed } from '../../features/web-dashboard/tenant/tenant.service';
+import { UploadReservation } from '../../common/upload-quota';
 
 const execAsync = promisify(exec);
 
@@ -44,6 +45,7 @@ export class AvailabilityController {
   }
 
   @Post('upload')
+  @Throttle({ default: { ttl: 60000, limit: 3 } })
   @UseInterceptors(
     FileInterceptor('file', {
       storage: diskStorage({
@@ -111,23 +113,40 @@ export class AvailabilityController {
       file.mimetype.startsWith('video/') ||
       /\.(mov|mp4|mkv|avi|webm)$/i.test(file.originalname);
 
-    // ponytail: feature gating galeri video properti untuk Lite & Bronze
     const effectiveTenantId = req?.user?.tenantId || req?.query?.tenantId;
-    if (effectiveTenantId && (isVideo || req?.query?.purpose === 'gallery')) {
-      const tenant = await Promise.resolve(
-        this.availabilityService.prisma?.tenant?.findUnique?.({
-          where: { id: effectiveTenantId },
-        }),
-      ).catch(() => null);
-      if (
-        tenant &&
-        (tenant.metadata as any)?.plan &&
-        !isFeatureAllowed(tenant.metadata, 'mediaGallery')
-      ) {
-        throw new BadRequestException(
-          'Fitur galeri foto & video properti eksklusif untuk paket Silver ke atas.',
-        );
+    let reservation: UploadReservation | null = null;
+    try {
+      // Feature checks happen after Multer writes the temporary upload, so remove it
+      // on rejection to avoid leaving plan-gated files on disk.
+      if (!effectiveTenantId) {
+        throw new ForbiddenException('Tenant context is required for media uploads');
       }
+      if (effectiveTenantId && (isVideo || req?.query?.purpose === 'gallery')) {
+        const tenant = await Promise.resolve(
+          this.availabilityService.prisma?.tenant?.findUnique?.({
+            where: { id: effectiveTenantId },
+          }),
+        );
+        if (!tenant) throw new ForbiddenException('Tenant not found');
+        if (
+          tenant &&
+          (tenant.metadata as any)?.plan &&
+          !isFeatureAllowed(tenant.metadata, 'mediaGallery')
+        ) {
+          throw new BadRequestException(
+            'Fitur galeri foto & video properti eksklusif untuk paket Silver ke atas.',
+          );
+        }
+      }
+      reservation = await this.availabilityService.reserveUploadedMedia(
+        effectiveTenantId,
+        file.path,
+        file.size,
+      );
+    } catch (error) {
+      if (file.path && fs.existsSync(file.path)) fs.unlinkSync(file.path);
+      await this.availabilityService.releaseUploadedMedia(reservation).catch(() => null);
+      throw error;
     }
 
     const finalFilename = file.filename;

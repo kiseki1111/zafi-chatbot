@@ -69,6 +69,10 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
       clearTimeout(existing.timer);
       existing.texts.push(text);
       existing.message.text = existing.texts.join('\n'); // Gabungkan chat beruntun
+      existing.message.inboundMessages = [
+        ...(existing.message.inboundMessages || []),
+        ...(message.inboundMessages || []),
+      ];
 
       existing.timer = setTimeout(() => {
         this.flushCustomerBuffer(customerKey, botKey);
@@ -100,6 +104,49 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
     this.processBotQueue(botKey);
   }
 
+  private async claimInboundMessages(task: IncomingMessage): Promise<boolean> {
+    if (!task.inboundMessages?.length || task.inboundClaimed) return true;
+    const claimed: { id: string; text: string }[] = [];
+    for (const inbound of task.inboundMessages) {
+      const result = await this.prisma.message.updateMany({
+        where: { id: inbound.id, processingState: 'QUEUED' },
+        data: { processingState: 'PROCESSING', processingUpdatedAt: new Date() },
+      });
+      if (result.count === 1) claimed.push(inbound);
+    }
+    if (!claimed.length) return false;
+    task.inboundMessages = claimed;
+    task.inboundClaimed = true;
+    task.text = claimed.map((item) => item.text).filter(Boolean).join('\n');
+    return true;
+  }
+
+  private async updateInboundState(task: IncomingMessage, state: string) {
+    const ids = task.inboundMessages?.map((item) => item.id) || [];
+    if (ids.length) {
+      await this.prisma.message.updateMany({
+        where: {
+          id: { in: ids },
+          processingState: { in: ['PROCESSING', 'REPLY_STARTED'] },
+        },
+        data: { processingState: state, processingUpdatedAt: new Date() },
+      });
+    }
+  }
+
+  private async touchInboundLease(task: IncomingMessage) {
+    const ids = task.inboundMessages?.map((item) => item.id) || [];
+    if (ids.length) {
+      await this.prisma.message.updateMany({
+        where: {
+          id: { in: ids },
+          processingState: { in: ['PROCESSING', 'REPLY_STARTED'] },
+        },
+        data: { processingUpdatedAt: new Date() },
+      });
+    }
+  }
+
   private async processBotQueue(botKey: string) {
     // Jika chatbot ini sedang sibuk membalas pesan, pesan berikutnya menunggu giliran secara FIFO
     if (this.activeProcessingBots.has(botKey)) return;
@@ -113,8 +160,23 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
         if (!task) continue;
 
         let isResponseHandled = false;
+        let responseGenerated = false;
         const taskKey = `${botKey}:${task.senderId}`;
+        let heartbeat: NodeJS.Timeout | undefined;
         try {
+          if (!(await this.claimInboundMessages(task))) {
+            continue;
+          }
+          if (task.inboundMessages?.length) {
+            heartbeat = setInterval(() => {
+              void this.touchInboundLease(task).catch((error) =>
+                this.logger.warn(
+                  `[Omnichannel] Gagal memperbarui lease pesan inbound: ${error?.message || error}`,
+                ),
+              );
+            }, 60_000);
+            heartbeat.unref?.();
+          }
           this.logger.log(
             `[Omnichannel] Chatbot "${botKey}" memproses pesan dari ${task.senderId} (Sisa antrean bot ini: ${queue.length})`,
           );
@@ -146,6 +208,7 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
             this.logger.log(
               `[Omnichannel] Chat ${task.senderId} (ID: ${conversation.id}) dalam mode human, AI 100% BYPASS/SKIP.`,
             );
+            await this.updateInboundState(task, 'SKIPPED');
             this.taskStartTimes.delete(taskKey);
             continue; // Skip reply AI
           }
@@ -171,33 +234,27 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
             this.logger.log(
               `[Omnichannel] Entitlement atau kuota tenant ${tenantId} tidak mengizinkan AI. Chat ${task.senderId} dialihkan otomatis ke mode human (admin takeover).`,
             );
+            await this.updateInboundState(task, 'SKIPPED');
             this.taskStartTimes.delete(taskKey);
             continue; // Skip reply AI, admin manusia mengambil alih di web dashboard
           }
 
-          const processPromise = (async () => {
-            const response = await this.csService.handleMessage(task);
-            if (response && response.text) {
-              isResponseHandled = true;
-            }
-            await task.replyCallback(response);
-            isResponseHandled = true;
-            this.taskStartTimes.delete(taskKey); // Cleanup tracking setelah sukses
-          })();
-
-          const timeoutPromise = new Promise((_, reject) =>
-            setTimeout(
-              () =>
-                reject(
-                  new Error(
-                    'Batas waktu pemrosesan pesan habis (Timeout 120s)',
-                  ),
-                ),
-              120000, // 2 menit per attempt — cukup waktu untuk server yang sibuk
-            ),
+          const response = await this.csService.handleMessage(task);
+          responseGenerated = Boolean(
+            response &&
+              (response.text ||
+                response.images?.length ||
+                response.videos?.length ||
+                response.order ||
+                response.lead),
           );
-
-          await Promise.race([processPromise, timeoutPromise]);
+          if (responseGenerated) {
+            await this.updateInboundState(task, 'REPLY_STARTED');
+          }
+          await task.replyCallback(response);
+          isResponseHandled = true;
+          await this.updateInboundState(task, 'COMPLETED');
+          this.taskStartTimes.delete(taskKey); // Cleanup tracking setelah sukses
         } catch (error: any) {
           this.logger.error(
             `[Omnichannel] Error memproses chat ${task.senderId} pada bot ${botKey}: ${error.message}`,
@@ -218,10 +275,16 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
           // ponytail: jangan pernah kirim pesan "sistem sedang sibuk" ke customer.
           // Terus retry selama ada waktu & retry count belum habis.
           if (
+            !responseGenerated &&
             !isResponseHandled &&
             retryCount < maxRetries &&
             remainingDurationMs > 0
           ) {
+            await this.updateInboundState(task, 'QUEUED').catch((stateError) =>
+              this.logger.error(
+                `[Omnichannel] Tidak dapat mengembalikan pesan ke QUEUED: ${stateError?.message || stateError}`,
+              ),
+            );
             (task as any)._retryCount = retryCount + 1;
 
             // Exponential backoff: 1s, 2s, 4s, 8s, ... max 60s
@@ -242,6 +305,7 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
               this.processBotQueue(botKey);
             }, delayMs);
           } else if (!isResponseHandled) {
+            await this.updateInboundState(task, 'FAILED').catch(() => null);
             // ponytail: JANGAN kirim "sistem sedang sibuk" — customer sudah menunggu 30 menit.
             // Log saja untuk debugging. Admin/monitoring akan lihat di log bahwa pesan gagal diproses.
             const elapsedSeconds = Math.round(elapsedMs / 1000);
@@ -277,6 +341,8 @@ export class OmnichannelQueueService implements BeforeApplicationShutdown {
             //   });
             // } catch (e) {}
           }
+        } finally {
+          if (heartbeat) clearInterval(heartbeat);
         }
       }
     } finally {

@@ -35,7 +35,8 @@ export class AuthController {
   ) {
     const result = await this.authService.login(loginDto, ip, userAgent);
     this.setAuthCookies(res, result.accessToken, result.refreshToken);
-    return result;
+    const { refreshToken: _refreshToken, ...response } = result;
+    return response;
   }
 
   // Batasi percobaan pendaftaran & login maksimal 10x per menit per IP (Anti-Spam & Anti-Brute-Force)
@@ -76,10 +77,10 @@ export class AuthController {
     const result = await this.authService.refreshTokens(
       verified.sub,
       tokenPlain,
-      verified.hasSubscription,
     );
     this.setAuthCookies(res, result.accessToken, result.refreshToken);
-    return result;
+    const { refreshToken: _refreshToken, ...response } = result;
+    return response;
   }
 
   private extractRefreshToken(

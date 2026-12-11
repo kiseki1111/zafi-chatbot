@@ -21,5 +21,7 @@ export interface IncomingMessage {
   audioUrl?: string;
   sessionName?: string;
   tenantId?: string;
+  inboundMessages?: { id: string; text: string }[];
+  inboundClaimed?: boolean;
   replyCallback: (response: AgentResponse) => Promise<void>;
 }

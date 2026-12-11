@@ -60,6 +60,10 @@ describe('E2E: Per-Tenant WAHA Personal Assistant (asisten-*) & HRIS Chat', () =
       id: 'conv-1',
       isAiEnabled: true,
     });
+    context.mockPrisma.conversation.upsert.mockResolvedValue({
+      id: 'conv-1',
+      isAiEnabled: true,
+    });
     context.mockPrisma.message.create.mockResolvedValue({ id: 'msg-1' });
   });
 
