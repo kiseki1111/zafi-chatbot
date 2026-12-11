@@ -12,15 +12,15 @@ The upload usage table starts at zero when migrated; existing files are not incl
 
 Set the repository secret `COOLIFY_WEBHOOK_URL` to the Coolify deployment webhook. If the backend has a separate Coolify service, set `COOLIFY_BACKEND_WEBHOOK_URL` too. Webhook URLs must remain in GitHub Secrets and must not be committed or printed in logs. Rotate any webhook UUID previously committed in the workflow history.
 
-Set the repository variable `PRODUCTION_HEALTHCHECK_URLS` to a comma-separated list of deployed health endpoints, for example:
+Optionally set the repository variable `PRODUCTION_HEALTHCHECK_URLS` to a comma-separated list of deployed health endpoints, for example:
 
 ```text
 https://<backend-host>/health
 ```
 
-Add another URL only when that deployed service exposes a real health endpoint that returns HTTP 2xx.
+Add another URL only when that deployed service exposes a real health endpoint that returns HTTP 2xx. When the variable is empty, deployment proceeds after Coolify accepts the webhook and the workflow warns that post-deployment health verification was skipped.
 
-The deploy job fails when this variable is absent, any configured Coolify webhook fails, or any health endpoint does not return a successful HTTP response after retries.
+The deploy job fails when any configured Coolify webhook fails or a configured health endpoint does not return a successful HTTP response after retries. An empty health-check variable means the deployment is not verified for service health.
 
 ## Other rollout effects
 

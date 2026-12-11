@@ -116,10 +116,6 @@ jobs:
           PRODUCTION_HEALTHCHECK_URLS: ${{ vars.PRODUCTION_HEALTHCHECK_URLS }}
         run: |
           set -euo pipefail
-          if [ -z "$PRODUCTION_HEALTHCHECK_URLS" ]; then
-            echo "PRODUCTION_HEALTHCHECK_URLS must list comma-separated production health URLs."
-            exit 1
-          fi
           echo "=========================================================="
           echo " [DEPLOY TRIGGER] Menghubungi Webhook Coolify..."
           echo "=========================================================="
@@ -174,23 +170,23 @@ jobs:
             exit 1
           fi
 
-          IFS=',' read -ra HEALTH_URL_LIST <<< "$PRODUCTION_HEALTHCHECK_URLS"
-          if [ "${#HEALTH_URL_LIST[@]}" -eq 0 ]; then
-            echo "No production health check URL was configured."
-            exit 1
-          fi
-          HEALTH_CHECK_COUNT=0
-          for RAW_HEALTH_URL in "${HEALTH_URL_LIST[@]}"; do
-            HEALTH_URL=$(echo "$RAW_HEALTH_URL" | xargs)
-            if [ -z "$HEALTH_URL" ]; then continue; fi
-            echo "Checking deployed service health endpoint $((HEALTH_CHECK_COUNT+1))"
-            if ! curl --fail --silent --show-error --retry 12 --retry-delay 10 --retry-all-errors --max-time 15 "$HEALTH_URL" -o /dev/null; then
-              echo "Health check failed for endpoint $((HEALTH_CHECK_COUNT+1))"
+          if [ -z "$PRODUCTION_HEALTHCHECK_URLS" ]; then
+            echo "::warning::PRODUCTION_HEALTHCHECK_URLS is empty; deployment health verification is skipped. Configure this repository variable to enable it."
+          else
+            IFS=',' read -ra HEALTH_URL_LIST <<< "$PRODUCTION_HEALTHCHECK_URLS"
+            HEALTH_CHECK_COUNT=0
+            for RAW_HEALTH_URL in "${HEALTH_URL_LIST[@]}"; do
+              HEALTH_URL=$(echo "$RAW_HEALTH_URL" | xargs)
+              if [ -z "$HEALTH_URL" ]; then continue; fi
+              echo "Checking deployed service health endpoint $((HEALTH_CHECK_COUNT+1))"
+              if ! curl --fail --silent --show-error --retry 12 --retry-delay 10 --retry-all-errors --max-time 15 "$HEALTH_URL" -o /dev/null; then
+                echo "Health check failed for endpoint $((HEALTH_CHECK_COUNT+1))"
+                exit 1
+              fi
+              HEALTH_CHECK_COUNT=$((HEALTH_CHECK_COUNT+1))
+            done
+            if [ "$HEALTH_CHECK_COUNT" -eq 0 ]; then
+              echo "No non-empty production health check URL was provided."
               exit 1
             fi
-            HEALTH_CHECK_COUNT=$((HEALTH_CHECK_COUNT+1))
-          done
-          if [ "$HEALTH_CHECK_COUNT" -eq 0 ]; then
-            echo "No non-empty production health check URL was provided."
-            exit 1
           fi

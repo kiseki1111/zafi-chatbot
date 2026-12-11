@@ -1,6 +1,6 @@
 # Multi-Tenant AI Chatbot & Omnichannel CRM Platform
 
-Deployment limits and the required health-check variable are documented in [DEPLOYMENT_SECURITY_CONFIG.md](./DEPLOYMENT_SECURITY_CONFIG.md).
+Deployment limits and optional health-check configuration are documented in [DEPLOYMENT_SECURITY_CONFIG.md](./DEPLOYMENT_SECURITY_CONFIG.md).
 
 Platform produksi **Multi-Tenant WhatsApp AI Chatbot** dan **Web CMS Dashboard** yang dirancang untuk mengotomasi layanan pelanggan, manajemen prospek (CRM), serta integrasi inventaris bisnis (UMKM, Real Estate/Properti, Travel/PO Bus).
 
