@@ -13,10 +13,19 @@ on:
       - "Dockerfile*"
       - "docker-compose*"
       - "package*.json"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "apps/backend/**"
+      - "apps/web/**"
+      - ".github/workflows/**"
+      - "Dockerfile*"
+      - "docker-compose*"
+      - "package*.json"
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   verify:
@@ -38,8 +47,12 @@ jobs:
         run: npm run build -w nextjs_tailwind_shadcn_ts
 
   build:
+    if: github.event_name != 'pull_request'
     needs: verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -80,6 +93,7 @@ jobs:
           no-cache: true
 
   deploy:
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     steps:
