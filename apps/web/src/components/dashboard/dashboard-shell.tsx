@@ -6,6 +6,7 @@ import { useAppStore } from "@/lib/app-store";
 import { Sidebar } from "./sidebar";
 import { Topbar } from "./topbar";
 import { BottomNav } from "./bottom-nav";
+import motion from "./client-motion.module.css";
 import dynamic from "next/dynamic";
 import { Skeleton } from "@/components/ui/skeleton";
 import { OnboardingWizardDialog } from "@/components/modules/onboarding/onboarding-wizard-dialog";
@@ -206,7 +207,7 @@ export function DashboardShell() {
   };
 
   return (
-    <div className="h-full w-full flex bg-muted/30 overflow-hidden">
+    <div className={cn("h-full w-full flex bg-muted/30 overflow-hidden", safeRole !== "superadmin" && motion.client)}>
       {/* Desktop sidebar */}
       <div className="hidden lg:flex w-64 shrink-0 border-r bg-sidebar flex-col h-full">
         <Sidebar />
@@ -220,7 +221,7 @@ export function DashboardShell() {
           renderedView === "crm" ? "p-0 lg:p-2 pb-16 lg:pb-2 overflow-x-hidden overflow-y-auto lg:overflow-hidden flex flex-col" :
           (renderedView === "chatbot" || renderedView === "assistant_chat") ? "p-0 lg:p-2 pb-16 lg:pb-2 overflow-hidden flex flex-col" : "p-4 lg:p-6 pb-20 lg:pb-6 overflow-y-scroll"
         )}>
-          <div key={renderedView} className={cn("animate-in fade-in-50 slide-in-from-bottom-2 duration-200 ease-out", (renderedView === "chatbot" || renderedView === "crm" || renderedView === "assistant_chat") && "flex-1 flex flex-col min-h-0", renderedView === "crm" && "min-h-full lg:min-h-0")}>
+          <div key={renderedView} className={cn(safeRole === "superadmin" ? "animate-in fade-in-50 slide-in-from-bottom-2 duration-200 ease-out" : motion.page, (renderedView === "chatbot" || renderedView === "crm" || renderedView === "assistant_chat") && "flex-1 flex flex-col min-h-0", renderedView === "crm" && "min-h-full lg:min-h-0")}>
             {render()}
           </div>
         </main>

@@ -459,7 +459,7 @@ export function BusLayoutView() {
       )}
 
       {/* Toolbar: Toggle Mode Drag & Drop vs Mode Booking */}
-      <Card className="p-3">
+      <Card data-motion="toolbar" className="p-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Button
@@ -510,7 +510,7 @@ export function BusLayoutView() {
       </Card>
 
       {/* Main Grid: Denah Drag-n-Drop (Kiri) + Info Kursi (Kanan) */}
-      <div className="grid gap-6 lg:grid-cols-3">
+      <div data-motion="group" className="grid gap-6 lg:grid-cols-3">
         {/* Kanvas Denah Bus */}
         <Card className="lg:col-span-2">
           <CardHeader className="pb-3 border-b">

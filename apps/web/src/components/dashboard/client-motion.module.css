@@ -1,0 +1,327 @@
+.client {
+  --motion-curve: cubic-bezier(.2,.75,.25,1);
+  position: relative;
+  isolation: isolate;
+  background:
+    radial-gradient(ellipse at 12% 10%, color-mix(in srgb, var(--brand-primary) 17%, transparent), transparent 46%),
+    radial-gradient(ellipse at 94% 87%, #5542a51c, transparent 38%),
+    linear-gradient(138deg, #081b25, #0a1722 48%, #101528);
+}
+
+.client::before {
+  content: "";
+  position: absolute;
+  z-index: 0;
+  inset: -28%;
+  pointer-events: none;
+  opacity: .75;
+  background:
+    radial-gradient(ellipse at 20% 23%, color-mix(in srgb, var(--brand-primary) 25%, transparent), transparent 34%),
+    radial-gradient(ellipse at 81% 29%, #35b8cf24, transparent 29%),
+    radial-gradient(ellipse at 73% 83%, #8070e021, transparent 36%);
+  filter: blur(30px);
+  transform: translate3d(0, 0, 0);
+  animation: aurora-drift 24s ease-in-out infinite alternate;
+}
+
+.client::after {
+  content: "";
+  position: absolute;
+  z-index: 0;
+  inset: 0;
+  pointer-events: none;
+  opacity: .16;
+  background-image: radial-gradient(#c9efff 0.55px, transparent .75px);
+  background-size: 43px 43px;
+  mask-image: linear-gradient(130deg, black, transparent 73%);
+}
+
+.client > * {
+  position: relative;
+  z-index: 1;
+}
+
+.client > :first-child {
+  background: color-mix(in srgb, var(--sidebar) 82%, transparent);
+  backdrop-filter: blur(20px) saturate(1.4);
+}
+
+.client header {
+  background: color-mix(in srgb, var(--background) 75%, transparent);
+  backdrop-filter: blur(22px) saturate(1.45);
+  border-bottom-color: color-mix(in srgb, var(--brand-primary) 22%, var(--border));
+}
+
+.client main {
+  background: transparent;
+}
+
+.client main [data-slot="card"] {
+  background: color-mix(in srgb, #eff9f8 94%, transparent);
+  border-color: color-mix(in srgb, var(--brand-primary) 15%, var(--border));
+  backdrop-filter: blur(16px) saturate(1.18);
+  box-shadow: 0 16px 44px #0209141c, inset 0 1px #ffffff11;
+  transition:
+    transform 240ms var(--motion-curve),
+    border-color 240ms ease,
+    box-shadow 240ms ease,
+    background-color 240ms ease;
+}
+
+:global(.dark) .client main [data-slot="card"] {
+  background: color-mix(in srgb, #14232e 92%, transparent);
+}
+
+.client nav [aria-current="page"] {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brand-primary) 55%, #c7fff1),
+    0 0 18px color-mix(in srgb, var(--brand-primary) 30%, transparent);
+}
+
+.client [data-slot="badge"] {
+  box-shadow: 0 0 14px color-mix(in srgb, var(--brand-primary) 13%, transparent);
+  transition: box-shadow 240ms ease, filter 240ms ease;
+}
+
+.client input:not([type="checkbox"]):not([type="radio"]),
+.client textarea,
+.client [role="combobox"] {
+  background-color: color-mix(in srgb, var(--background) 81%, transparent);
+  border-color: color-mix(in srgb, var(--brand-primary) 20%, var(--border));
+  transition: border-color 180ms ease, box-shadow 180ms ease, background-color 180ms ease;
+}
+
+.client :is(input, textarea, [role="combobox"]):focus-visible {
+  border-color: color-mix(in srgb, var(--brand-primary) 72%, #baf8ec);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand-primary) 20%, transparent),
+    0 0 22px color-mix(in srgb, var(--brand-primary) 12%, transparent);
+}
+
+.client [data-slot="skeleton"] {
+  background: linear-gradient(105deg, var(--muted) 24%, color-mix(in srgb, var(--brand-primary) 18%, var(--muted)) 42%, var(--muted) 62%);
+  background-size: 230% 100%;
+  animation: skeleton-glide 1.7s ease-in-out infinite;
+}
+
+.client [data-slot="tabs-list"] {
+  border: 1px solid color-mix(in srgb, var(--brand-primary) 20%, var(--border));
+  background: color-mix(in srgb, var(--background) 76%, transparent);
+  backdrop-filter: blur(12px);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  /* Cap the entrance at four siblings even when a catalog has hundreds of items. */
+  .client [data-motion="group"] > :nth-child(-n+4),
+  .client [data-motion="panel"] {
+    animation: panel-in 360ms var(--motion-curve) backwards;
+  }
+  .client [data-motion="group"] > :nth-child(2) { animation-delay: 45ms; }
+  .client [data-motion="group"] > :nth-child(3) { animation-delay: 90ms; }
+  .client [data-motion="group"] > :nth-child(4) { animation-delay: 135ms; }
+
+  .client [data-motion="toolbar"] {
+    animation: toolbar-in 280ms var(--motion-curve);
+  }
+
+  .client > :first-child nav > div {
+    animation: nav-arrive 380ms var(--motion-curve) backwards;
+  }
+  .client > :first-child nav > div:nth-child(2) { animation-delay: 35ms; }
+  .client > :first-child nav > div:nth-child(3) { animation-delay: 70ms; }
+  .client > :first-child nav > div:nth-child(4) { animation-delay: 105ms; }
+  .client > :first-child nav > div:nth-child(5) { animation-delay: 140ms; }
+  .client > :first-child nav > div:nth-child(6) { animation-delay: 175ms; }
+  .client > :first-child nav > div:nth-child(7) { animation-delay: 210ms; }
+  .client > :first-child nav > div:nth-child(8) { animation-delay: 245ms; }
+  .client nav[aria-label="Navigasi Bawah Mobile"] > div > button {
+    animation: nav-arrive 380ms var(--motion-curve) backwards;
+  }
+  .client nav[aria-label="Navigasi Bawah Mobile"] > div > button:nth-child(2) { animation-delay: 35ms; }
+  .client nav[aria-label="Navigasi Bawah Mobile"] > div > button:nth-child(3) { animation-delay: 70ms; }
+  .client nav[aria-label="Navigasi Bawah Mobile"] > div > button:nth-child(4) { animation-delay: 105ms; }
+  .client nav[aria-label="Navigasi Bawah Mobile"] > div > button:nth-child(5) { animation-delay: 140ms; }
+
+  /* Respond to focus once, so composing a message leaves its caret steady. */
+  .client :is(input:not([type="checkbox"]):not([type="radio"]), textarea):focus-visible,
+  :global(body):has(.client) [role="dialog"] :is(input, textarea):focus-visible {
+    animation: focus-ring 340ms ease-out;
+  }
+
+  .client :is([role="switch"], [role="checkbox"])[data-state="checked"] > :first-child {
+    animation: settle 190ms var(--motion-curve);
+  }
+
+  .page {
+    position: relative;
+    animation: reveal 200ms ease-out;
+  }
+
+  /* A short streak traces the leading edge, outside the document flow. */
+  .page::before {
+    content: "";
+    position: absolute;
+    inset: 0 auto auto 0;
+    height: 2px;
+    width: min(72%, 32rem);
+    z-index: 1;
+    pointer-events: none;
+    transform-origin: left;
+    opacity: 0;
+    background: linear-gradient(90deg, transparent, var(--brand-primary, #059669) 30%, #87e8d4 56%, #a4aaff 85%, transparent);
+    animation: trace 560ms var(--motion-curve);
+  }
+
+  /* A second, shorter glint follows the leading edge when the view changes. */
+  .page::after {
+    content: "";
+    position: absolute;
+    inset: 2px auto auto 0;
+    width: min(16%, 6rem);
+    height: 2px;
+    opacity: 0;
+    pointer-events: none;
+    z-index: 1;
+    background: linear-gradient(90deg, transparent, #81b6ef, #baffdb, transparent);
+    animation: glint 540ms var(--motion-curve);
+  }
+
+  .client nav [aria-current="page"] svg {
+    animation: settle 260ms var(--motion-curve);
+  }
+
+  .client [data-slot="tabs-content"][data-state="active"] {
+    animation: reveal 160ms ease-out;
+  }
+
+  .client [data-slot="button"]:enabled:active {
+    scale: .97;
+    transition-duration: 80ms;
+  }
+
+  .client [data-slot="button"]:enabled:hover {
+    transform: translateY(-1px);
+    filter: brightness(1.035);
+    box-shadow: 0 6px 18px color-mix(in srgb, var(--brand-primary) 15%, transparent);
+  }
+
+  .client main [data-slot="card"]:hover {
+    transform: translateY(-2px);
+    border-color: color-mix(in srgb, var(--brand-primary) 46%, var(--border));
+    box-shadow: 0 22px 54px #02091430,
+      0 0 24px color-mix(in srgb, var(--brand-primary) 12%, transparent),
+      inset 0 1px #ffffff20;
+  }
+
+  .client nav [aria-current="page"]::after {
+    content: "";
+    position: absolute;
+    inset: 7px auto 7px -1px;
+    width: 2px;
+    border-radius: 9px;
+    background: #c4ffec;
+    box-shadow: 0 0 13px 2px color-mix(in srgb, var(--brand-primary) 70%, #a1fff0);
+  }
+
+  .client [data-motion="group"] > :nth-child(-n+4) {
+    transform-origin: center bottom;
+  }
+
+  .client main tr {
+    transition: background-color 180ms ease, color 180ms ease;
+  }
+
+  /* Radix places overlay content under body, outside the dashboard shell. */
+  :global(body):has(.client) [data-slot="dialog-content"][data-state="open"] {
+    animation: arrive 180ms cubic-bezier(.2,.75,.25,1);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .client tbody tr:is(:hover, :focus-within) > :first-child {
+    box-shadow: inset 3px 0 var(--brand-primary, #059669);
+    animation: row-mark 160ms ease-out;
+  }
+  .client [role="button"]:hover [data-slot="avatar"] {
+    scale: 1.045;
+    transition: scale 150ms ease-out;
+  }
+}
+
+@keyframes panel-in {
+  from { opacity: .76; translate: 0 9px; }
+  to { opacity: 1; translate: 0 0; }
+}
+@keyframes toolbar-in {
+  from { opacity: .74; translate: -6px 0; }
+  to { opacity: 1; translate: 0 0; }
+}
+@keyframes nav-arrive {
+  from { opacity: .65; translate: -10px 0; }
+  to { opacity: 1; translate: 0 0; }
+}
+@keyframes focus-ring {
+  from { outline: 2px solid var(--brand-primary, #059669); outline-offset: 0; }
+  to { outline: 2px solid transparent; outline-offset: 4px; }
+}
+@keyframes row-mark {
+  from { box-shadow: inset 0 0 transparent; }
+}
+
+@keyframes aurora-drift {
+  from { transform: translate3d(-2.5%, -1.5%, 0) rotate(-2deg) scale(1); }
+  to { transform: translate3d(2.5%, 1.5%, 0) rotate(2deg) scale(1.06); }
+}
+
+@keyframes skeleton-glide {
+  to { background-position: -230% 0; }
+}
+
+@keyframes reveal {
+  from { opacity: .8; }
+  to { opacity: 1; }
+}
+@keyframes trace {
+  0% { transform: scaleX(.04); opacity: 0; }
+  32% { opacity: .9; }
+  100% { transform: scaleX(1); opacity: 0; }
+}
+@keyframes glint {
+  0% { opacity: 0; transform: translateX(0) scaleX(.25); }
+  35% { opacity: 1; }
+  100% { opacity: 0; transform: translateX(330%) scaleX(.8); }
+}
+@keyframes settle {
+  from { transform: translateY(2px) rotate(-9deg) scale(.9); }
+  to { transform: none; }
+}
+@keyframes arrive {
+  from { opacity: .5; transform: translateY(5px) scale(.99); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .client::before,
+  .client [data-slot="skeleton"] {
+    animation: none;
+  }
+
+  .client [data-slot="skeleton"] {
+    background: var(--muted);
+  }
+
+  .client *,
+  .client *::before,
+  .client *::after {
+    scroll-behavior: auto !important;
+    transition-duration: .01ms !important;
+  }
+
+  .client :is(nav button, [data-slot="button"]) {
+    transition-duration: 0s;
+    scale: none;
+    translate: none;
+  }
+
+  :global(body):has(.client) :is([data-slot="dialog-content"], [data-slot="dialog-overlay"], [data-slot="sheet-content"], [data-slot="sheet-overlay"]) {
+    animation: none;
+  }
+}

@@ -604,7 +604,7 @@ export function CrmPage() {
   return (
     <div className="flex flex-col flex-1 min-h-full lg:min-h-0 gap-3 p-4 lg:p-2 pb-20 lg:pb-2 overflow-y-auto lg:overflow-hidden">
       {/* HEADER */}
-      <div className="rounded-xl border bg-card p-4 sm:p-5 shadow-xs shrink-0">
+      <div data-motion="toolbar" className="rounded-xl border bg-card p-4 sm:p-5 shadow-xs shrink-0">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="h-9 w-9 rounded-lg bg-emerald-100 dark:bg-emerald-950/40 text-emerald-600 grid place-items-center shrink-0">
@@ -719,7 +719,7 @@ export function CrmPage() {
       )}
 
       {/* Main Container: Tabel mengisi seluruh div tanpa gap / padding padding internal */}
-      <div className="rounded-xl border bg-card flex-1 flex flex-col min-h-[20rem] lg:min-h-0 overflow-hidden shadow-xs">
+      <div data-motion="panel" className="rounded-xl border bg-card flex-1 flex flex-col min-h-[20rem] lg:min-h-0 overflow-hidden shadow-xs">
         <div className="flex-1 min-h-0 overflow-auto">
           {loading ? (
             <div className="p-4 space-y-3">

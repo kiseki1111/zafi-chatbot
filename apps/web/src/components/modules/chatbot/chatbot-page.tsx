@@ -1944,7 +1944,7 @@ export function ChatbotPage() {
   return (
     <div className="flex flex-col flex-1 h-full min-h-0 gap-1.5">
       {/* ===== Top Session Selector Bar (Single Streamlined Row) ===== */}
-      <div className={cn(
+      <div data-motion="toolbar" className={cn(
         "flex items-center justify-between gap-2 px-3 py-1.5 bg-card border rounded-xl shadow-2xs shrink-0",
         !mobileShowList && activeId ? "hidden md:flex" : "flex"
       )}>
@@ -2037,7 +2037,7 @@ export function ChatbotPage() {
       )}
 
       {/* ===== Main 3-column ===== */}
-      <div className="flex-1 flex gap-2 min-h-0">
+      <div data-motion="group" className="flex-1 flex gap-2 min-h-0">
         {/* ----- Left: contact list ----- */}
         <Card
           className={cn(

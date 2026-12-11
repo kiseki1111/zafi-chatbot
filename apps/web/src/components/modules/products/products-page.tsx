@@ -749,7 +749,7 @@ export function ProductsPage() {
       )}
 
       {/* Shopee-like Status Filter Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div data-motion="group" className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <Card
           onClick={() => setStatusFilter("all")}
           className={`cursor-pointer transition-all border p-3.5 ${
@@ -808,7 +808,7 @@ export function ProductsPage() {
       </div>
 
       {/* Shopee-style Table Toolbar */}
-      <Card className="shadow-2xs overflow-hidden">
+      <Card data-motion="panel" className="shadow-2xs overflow-hidden">
         <div className="p-3.5 border-b bg-muted/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2 flex-1 max-w-md">
             <div className="relative flex-1">

@@ -417,7 +417,7 @@ export function FollowupPage() {
       )}
 
       {/* Stats Cards - Centered & Proportional (Zero empty space) */}
-      <div className="grid grid-cols-3 gap-2 sm:gap-3">
+      <div data-motion="group" className="grid grid-cols-3 gap-2 sm:gap-3">
         <Card className="p-3 sm:p-4 flex flex-col items-center justify-center text-center shadow-xs">
           <div className="h-8 w-8 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 grid place-items-center mb-1.5 shrink-0">
             <Send className="h-4 w-4" />
@@ -448,7 +448,7 @@ export function FollowupPage() {
       </div>
 
       {/* Config + Pending Side by Side */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6">
+      <div data-motion="group" className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6">
         {/* Config - Clean & Un-crowded */}
         <Card className="shadow-xs">
           <CardHeader className="pb-3 border-b">
@@ -679,7 +679,7 @@ export function FollowupPage() {
       </div>
 
       {/* History */}
-      <Card>
+      <Card data-motion="panel">
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
             <History className="h-4 w-4" />
