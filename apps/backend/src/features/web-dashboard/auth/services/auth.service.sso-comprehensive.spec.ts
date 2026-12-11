@@ -28,6 +28,7 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
     tenant: {
       findUnique: jest.fn(),
       create: jest.fn(),
+      updateMany: jest.fn(),
     },
     auditLog: {
       create: jest.fn(),
@@ -59,6 +60,7 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
 
   const mockConsoleEntitlement = {
     chatbotEntitlement: jest.fn(),
+    chatbotAccountActive: jest.fn(),
   };
 
   beforeAll(async () => {
@@ -73,10 +75,12 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
     mockPrisma.refreshToken.deleteMany.mockResolvedValue({ count: 0 });
     mockPrisma.refreshToken.findMany.mockResolvedValue([]);
     mockPrisma.auditLog.create.mockResolvedValue({});
+    mockPrisma.tenant.updateMany.mockResolvedValue({ count: 1 });
     mockConsoleEntitlement.chatbotEntitlement.mockResolvedValue({
       allowed: true,
       limits: {},
     });
+    mockConsoleEntitlement.chatbotAccountActive.mockResolvedValue(true);
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -504,6 +508,52 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
         service.login({ email: 'victim@store.com', passwordPlain: 'pass' }, '127.0.0.1', 'jest-ua'),
       ).rejects.toThrow(UnauthorizedException);
 
+      expect(mockPrisma.user.upsert).not.toHaveBeenCalled();
+    });
+
+    it('menolak tenant yang sudah dimiliki customer Console lain, termasuk user baru', async () => {
+      (axios.post as jest.Mock).mockResolvedValueOnce({
+        data: {
+          valid: true,
+          entitled: true,
+          customerId: 'cust-A',
+          customerName: 'A',
+          chatbotTenantId: 'tenant-B',
+        },
+      });
+      mockPrisma.user.findUnique.mockResolvedValueOnce(null);
+      mockPrisma.tenant.findUnique.mockResolvedValueOnce({
+        id: 'tenant-B',
+        consoleCustomerId: 'cust-B',
+        metadata: {},
+      });
+
+      await expect(
+        service.login({ email: 'new@customer-a.test', passwordPlain: 'pass' }, '127.0.0.1', 'jest-ua'),
+      ).rejects.toThrow(ForbiddenException);
+      expect(mockPrisma.user.upsert).not.toHaveBeenCalled();
+      expect(mockPrisma.tenant.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('fails closed when tenant ownership changes during Console customer backfill', async () => {
+      (axios.post as jest.Mock).mockResolvedValueOnce({
+        data: {
+          valid: true,
+          entitled: true,
+          customerId: 'cust-A',
+          customerName: 'A',
+          chatbotTenantId: 'tenant-A',
+        },
+      });
+      mockPrisma.user.findUnique.mockResolvedValueOnce(null);
+      mockPrisma.tenant.findUnique
+        .mockResolvedValueOnce({ id: 'tenant-A', consoleCustomerId: null, metadata: {} })
+        .mockResolvedValueOnce({ id: 'tenant-A', consoleCustomerId: 'cust-B', metadata: {} });
+      mockPrisma.tenant.updateMany.mockResolvedValueOnce({ count: 0 });
+
+      await expect(
+        service.login({ email: 'new@customer-a.test', passwordPlain: 'pass' }, '127.0.0.1', 'jest-ua'),
+      ).rejects.toThrow(ForbiddenException);
       expect(mockPrisma.user.upsert).not.toHaveBeenCalled();
     });
 
@@ -1373,6 +1423,7 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
         id: 'u1',
         email: 'u1@t1.com',
         role: 'manager',
+        authSource: AuthSource.LEGACY_LOCAL,
         deletedAt: null,
       });
 
@@ -1410,6 +1461,62 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
       expect(accessPayload.hasSubscription).toBe(false);
       expect(refreshPayload.hasSubscription).toBeUndefined();
       expect(mockConsoleEntitlement.chatbotEntitlement).toHaveBeenCalledWith('cust-console');
+    });
+
+    it('denies refresh and revokes all sessions when the Console account is disabled', async () => {
+      const tokenHash = await bcrypt.hash('rt-console-disabled', 4);
+      mockPrisma.refreshToken.findMany.mockResolvedValueOnce([
+        { id: 'rt-console-disabled-row', userId: 'u-console', tokenHash, expiresAt: new Date(Date.now() + 60_000) },
+      ]);
+      mockPrisma.user.findUnique.mockResolvedValueOnce({
+        id: 'u-console',
+        email: 'console@example.test',
+        role: 'manager',
+        authSource: AuthSource.CONSOLE,
+        tenantId: 'tenant-console',
+        deletedAt: null,
+        isActive: true,
+        tenant: { consoleCustomerId: 'cust-console', metadata: {} },
+      });
+      mockConsoleEntitlement.chatbotAccountActive.mockResolvedValueOnce(false);
+
+      await expect(
+        service.refreshTokens('u-console', 'rt-console-disabled'),
+      ).rejects.toThrow(UnauthorizedException);
+
+      expect(mockConsoleEntitlement.chatbotAccountActive).toHaveBeenCalledWith(
+        'cust-console',
+        'console@example.test',
+      );
+      expect(mockPrisma.refreshToken.deleteMany).toHaveBeenCalledWith({
+        where: { userId: 'u-console' },
+      });
+      expect(mockPrisma.refreshToken.delete).not.toHaveBeenCalled();
+      expect(mockPrisma.refreshToken.create).not.toHaveBeenCalled();
+    });
+
+    it('keeps the refresh token when Console account status cannot be verified', async () => {
+      const tokenHash = await bcrypt.hash('rt-console-status-offline', 4);
+      mockPrisma.refreshToken.findMany.mockResolvedValueOnce([
+        { id: 'rt-console-status-offline-row', userId: 'u-console', tokenHash, expiresAt: new Date(Date.now() + 60_000) },
+      ]);
+      mockPrisma.user.findUnique.mockResolvedValueOnce({
+        id: 'u-console',
+        email: 'console@example.test',
+        role: 'manager',
+        authSource: AuthSource.CONSOLE,
+        tenantId: 'tenant-console',
+        deletedAt: null,
+        isActive: true,
+        tenant: { consoleCustomerId: 'cust-console', metadata: {} },
+      });
+      mockConsoleEntitlement.chatbotAccountActive.mockResolvedValueOnce(null);
+
+      await expect(
+        service.refreshTokens('u-console', 'rt-console-status-offline'),
+      ).rejects.toThrow('Status akun Console belum dapat diverifikasi');
+      expect(mockPrisma.refreshToken.delete).not.toHaveBeenCalled();
+      expect(mockPrisma.refreshToken.create).not.toHaveBeenCalled();
     });
 
     it('keeps the old refresh token when Console entitlement cannot be verified', async () => {
@@ -1488,6 +1595,7 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
         id: 'u1',
         email: 'u1@t1.com',
         role: 'manager',
+        authSource: AuthSource.LEGACY_LOCAL,
         deletedAt: null,
       });
 

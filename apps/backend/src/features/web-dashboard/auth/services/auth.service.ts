@@ -111,6 +111,13 @@ export class AuthService {
       throw userLookupError;
     }
 
+    if (!consoleResult.customerId) {
+      throw new ForbiddenException(
+        'Data pelanggan ZAF Console tidak lengkap untuk menautkan tenant.',
+      );
+    }
+    const customerId = consoleResult.customerId;
+
     // Anti-hijack: existingUser sudah di-resolve SEBELUM membuat efek samping apapun (auto-provisioning tenant
     // baru + lapor ke Console) -- supaya percobaan yang akhirnya ditolak tidak sempat mengubah state
     // Console/chatbot sama sekali.
@@ -127,8 +134,7 @@ export class AuthService {
     let tenantId = consoleResult.chatbotTenantId;
     if (!tenantId) {
       const sameConsoleCustomer =
-        Boolean(consoleResult.customerId) &&
-        existingUser?.tenant?.consoleCustomerId === consoleResult.customerId;
+        existingUser?.tenant?.consoleCustomerId === customerId;
 
       if (existingUser && !sameConsoleCustomer) {
         // Console belum pernah menautkan customer ini KE tenant chatbot apapun, TAPI email ini
@@ -156,20 +162,20 @@ export class AuthService {
       // saat mode preview unsubscribed), pakai/buat tenant untuk customerId ini.
       if (sameConsoleCustomer && existingUser?.tenantId) {
         tenantId = existingUser.tenantId;
-        if (isEntitled && consoleResult.customerId) {
+        if (isEntitled) {
           await this.notifyConsoleTenantLinked(
-            consoleResult.customerId,
+            customerId,
             tenantId,
           ).catch((err) => {
             this.logger.warn(
-              `[SSO] notifyConsoleTenantLinked gagal customerId=${consoleResult.customerId} tenantId=${tenantId}: ${err?.code || err?.message || err}`,
+              `[SSO] notifyConsoleTenantLinked gagal customerId=${customerId} tenantId=${tenantId}: ${err?.code || err?.message || err}`,
             );
             return null;
           });
         }
       } else {
         tenantId = await this.autoProvisionTenant(
-          consoleResult.customerId!,
+          customerId,
           consoleResult.customerName,
         );
       }
@@ -182,24 +188,32 @@ export class AuthService {
       );
     }
 
-    // Backfill consoleCustomerId jika tenant tertaut lewat chatbotTenantId tapi kolomnya masih kosong
-    if (
-      !tenant.consoleCustomerId &&
-      consoleResult.customerId &&
-      typeof this.prisma.tenant.update === 'function'
-    ) {
-      await this.prisma.tenant
-        .update({
-          where: { id: tenant.id },
-          data: { consoleCustomerId: consoleResult.customerId },
-        })
-        .catch(() => null);
-    }
-
     // Anti-hijack (jalur chatbotTenantId sudah tertaut): email ini tidak boleh dipakai user lokal
     // di tenant LAIN dari yang ditautkan Console -- jangan pernah dipindah diam-diam.
     if (existingUser && existingUser.tenantId !== tenantId) {
       throw new UnauthorizedException('Email ini sudah dipakai akun chatbot lain. Hubungi tim ZAF.');
+    }
+
+    if (tenant.consoleCustomerId && tenant.consoleCustomerId !== customerId) {
+      throw new ForbiddenException(
+        'Tenant Chatbot sudah tertaut ke pelanggan Console lain.',
+      );
+    }
+    if (!tenant.consoleCustomerId) {
+      const linked = await this.prisma.tenant.updateMany({
+        where: { id: tenant.id, consoleCustomerId: null },
+        data: { consoleCustomerId: customerId },
+      });
+      if (linked.count !== 1) {
+        const currentTenant = await this.prisma.tenant.findUnique({
+          where: { id: tenant.id },
+        });
+        if (!currentTenant || currentTenant.consoleCustomerId !== customerId) {
+          throw new ForbiddenException(
+            'Tenant Chatbot berubah atau sudah tertaut ke pelanggan Console lain.',
+          );
+        }
+      }
     }
 
     const user = await this.prisma.user.upsert({
@@ -697,16 +711,30 @@ export class AuthService {
     if (this.resolveAuthSource(user) === AuthSource.CONSOLE) {
       const customerId = user.tenant?.consoleCustomerId;
       if (!customerId) {
-        hasSubscription = false;
-      } else {
-        const entitlement = await this.consoleEntitlement?.chatbotEntitlement(customerId);
-        if (!entitlement) {
-          throw new ServiceUnavailableException(
-            'Status langganan belum dapat diverifikasi. Coba lagi beberapa saat.',
-          );
-        }
-        hasSubscription = entitlement.allowed;
+        throw new ServiceUnavailableException(
+          'Akun Console belum memiliki tautan tenant yang dapat diverifikasi.',
+        );
       }
+      const accountActive = await this.consoleEntitlement?.chatbotAccountActive(
+        customerId,
+        user.email,
+      );
+      if (accountActive === null || accountActive === undefined) {
+        throw new ServiceUnavailableException(
+          'Status akun Console belum dapat diverifikasi. Coba lagi beberapa saat.',
+        );
+      }
+      if (!accountActive) {
+        await this.prisma.refreshToken.deleteMany({ where: { userId } });
+        throw new UnauthorizedException('Akun Console Anda dinonaktifkan.');
+      }
+      const entitlement = await this.consoleEntitlement?.chatbotEntitlement(customerId);
+      if (!entitlement) {
+        throw new ServiceUnavailableException(
+          'Status langganan belum dapat diverifikasi. Coba lagi beberapa saat.',
+        );
+      }
+      hasSubscription = entitlement.allowed;
     }
 
     // Hapus token lama hanya setelah validasi user dan entitlement berhasil.

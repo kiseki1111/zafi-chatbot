@@ -1,6 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
+import { AuthSource } from '@prisma/client';
 import request from 'supertest';
 import axios from 'axios';
 import * as bcrypt from 'bcrypt';
@@ -216,6 +217,7 @@ describe('Skenario SSO Komprehensif (HTTP / Controller E2E)', () => {
       id: 'u-rot',
       email: 'rot@toko.com',
       role: 'manager',
+      authSource: AuthSource.LEGACY_LOCAL,
       deletedAt: null,
     });
 

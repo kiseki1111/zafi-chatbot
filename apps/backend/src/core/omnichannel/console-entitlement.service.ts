@@ -20,6 +20,29 @@ export class ConsoleEntitlementService {
 
   constructor(private readonly config: ConfigService) {}
 
+  async chatbotAccountActive(
+    customerId: string,
+    email: string,
+  ): Promise<boolean | null> {
+    if (!customerId || !email) return null;
+    const key = this.config.get<string>('CONSOLE_SSO_KEY')?.trim() ?? '';
+    if (key.length < 32) return null;
+    const baseUrl = (
+      this.config.get<string>('CONSOLE_API_URL') || 'http://localhost:17342'
+    ).replace(/\/$/, '');
+    try {
+      const response = await axios.post<unknown>(
+        `${baseUrl}/api/integration/v1/sso/account-status`,
+        { customerId, email: email.trim().toLowerCase() },
+        { timeout: 3000, headers: { Authorization: `Bearer ${key}` } },
+      );
+      const body = response.data as Record<string, unknown> | null;
+      return body && typeof body.active === 'boolean' ? body.active : null;
+    } catch {
+      return null;
+    }
+  }
+
   async chatbotEntitlement(
     customerId: string,
   ): Promise<ChatbotEntitlement | null> {

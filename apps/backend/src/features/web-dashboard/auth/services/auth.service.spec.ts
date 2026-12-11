@@ -23,6 +23,7 @@ describe('AuthService.login (Console adalah satu-satunya sumber kredensial, auto
     tenant: {
       findUnique: jest.fn(),
       create: jest.fn(),
+      updateMany: jest.fn(),
     },
     auditLog: {
       create: jest.fn(),
@@ -55,6 +56,7 @@ describe('AuthService.login (Console adalah satu-satunya sumber kredensial, auto
     jest.clearAllMocks();
     (axios.post as jest.Mock).mockReset();
     (mockConfigService.get as jest.Mock).mockImplementation(baseConfigGet);
+    mockPrisma.tenant.updateMany.mockResolvedValue({ count: 1 });
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [

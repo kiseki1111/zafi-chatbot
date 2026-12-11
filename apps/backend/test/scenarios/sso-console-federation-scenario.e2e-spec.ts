@@ -116,7 +116,12 @@ describe('Skenario SSO: federasi login Chatbot <-> ZAF Console', () => {
 
     it('REGRESSI (hijack): Console valid tapi belum ditautkan/tidak entitled TIDAK boleh membajak user lokal dengan email sama di tenant lain', async () => {
       (axios.post as jest.Mock).mockResolvedValue({
-        data: { valid: true, chatbotTenantId: null },
+        data: {
+          valid: true,
+          entitled: false,
+          customerId: 'cust-victim',
+          chatbotTenantId: null,
+        },
       });
       context.mockPrisma.user.findUnique.mockResolvedValue({
         id: 'victim-1',
@@ -136,7 +141,12 @@ describe('Skenario SSO: federasi login Chatbot <-> ZAF Console', () => {
 
     it('ditautkan tapi tenant itu tidak ada di database chatbot ini: tolak 403 (tenant belum disiapkan)', async () => {
       (axios.post as jest.Mock).mockResolvedValue({
-        data: { valid: true, entitled: true, chatbotTenantId: 'tenant-tidak-ada' },
+        data: {
+          valid: true,
+          entitled: true,
+          customerId: 'cust-new',
+          chatbotTenantId: 'tenant-tidak-ada',
+        },
       });
       context.mockPrisma.user.findUnique.mockResolvedValue(null);
       context.mockPrisma.tenant.findUnique.mockResolvedValue(null);
@@ -149,7 +159,12 @@ describe('Skenario SSO: federasi login Chatbot <-> ZAF Console', () => {
 
     it('ditautkan DAN tenant ada: login berhasil, user dipasang (upsert) di tenant itu, cookie access_token terpasang', async () => {
       (axios.post as jest.Mock).mockResolvedValue({
-        data: { valid: true, entitled: true, chatbotTenantId: 'tenant-linked-001' },
+        data: {
+          valid: true,
+          entitled: true,
+          customerId: 'cust-linked',
+          chatbotTenantId: 'tenant-linked-001',
+        },
       });
       context.mockPrisma.user.findUnique.mockResolvedValue(null); // belum pernah login lewat chatbot
       context.mockPrisma.tenant.findUnique.mockResolvedValue({ id: 'tenant-linked-001' });

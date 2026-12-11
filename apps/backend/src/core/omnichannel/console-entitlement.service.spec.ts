@@ -50,6 +50,46 @@ describe('ConsoleEntitlementService', () => {
     );
   });
 
+  it('checks Console account status for the same customer without caching it', async () => {
+    (axios.post as jest.Mock)
+      .mockResolvedValueOnce({ data: { active: true } })
+      .mockResolvedValueOnce({ data: { active: false } });
+
+    await expect(
+      service.chatbotAccountActive('cust-1', ' User@Example.Test '),
+    ).resolves.toBe(true);
+    await expect(
+      service.chatbotAccountActive('cust-1', 'user@example.test'),
+    ).resolves.toBe(false);
+    expect(axios.post).toHaveBeenNthCalledWith(
+      1,
+      'https://console.example.test/api/integration/v1/sso/account-status',
+      { customerId: 'cust-1', email: 'user@example.test' },
+      {
+        timeout: 3000,
+        headers: { Authorization: `Bearer ${env.CONSOLE_SSO_KEY}` },
+      },
+    );
+    expect(axios.post).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([undefined, {}, { active: 'true' }])(
+    'fails closed on malformed Console account status %j',
+    async (data) => {
+      (axios.post as jest.Mock).mockResolvedValueOnce({ data });
+      await expect(
+        service.chatbotAccountActive('cust-1', 'user@example.test'),
+      ).resolves.toBeNull();
+    },
+  );
+
+  it('fails closed when Console account status cannot be reached', async () => {
+    (axios.post as jest.Mock).mockRejectedValueOnce(new Error('timeout'));
+    await expect(
+      service.chatbotAccountActive('cust-1', 'user@example.test'),
+    ).resolves.toBeNull();
+  });
+
   it('reuses the latest Console response for 30 seconds, then refreshes it', async () => {
     (axios.get as jest.Mock)
       .mockResolvedValueOnce({
