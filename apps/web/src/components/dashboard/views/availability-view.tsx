@@ -1925,7 +1925,7 @@ export function AvailabilityView() {
       )}
 
       {/* Summary Cards */}
-      <div data-motion="group" className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
         <Card className="p-3 sm:p-4 flex flex-col justify-between">
           <span className="text-xs sm:text-sm text-muted-foreground font-medium">Total Unit</span>
           <span className="text-xl sm:text-2xl font-bold mt-1.5 sm:mt-2">{stats.total}</span>
@@ -1945,7 +1945,7 @@ export function AvailabilityView() {
       </div>
 
       {/* Control Bar */}
-      <div data-motion="toolbar" className="flex flex-col sm:flex-row items-center justify-between gap-4">
+      <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
         <div className="flex items-center gap-2 w-full sm:w-auto">
           <div className="relative w-full sm:w-64">
             <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />

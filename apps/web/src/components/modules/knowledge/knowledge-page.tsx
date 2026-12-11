@@ -694,7 +694,7 @@ export function KnowledgePage() {
   return (
     <div className="space-y-4 p-1">
       {/* Header - Minimalist & Compact (Zero Overlapping) */}
-      <div data-motion="toolbar" className="rounded-xl border bg-card p-3 sm:p-4 shadow-xs space-y-2">
+      <div className="rounded-xl border bg-card p-3 sm:p-4 shadow-xs space-y-2">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
           <div className="flex items-center gap-2">
             <div className="h-8 w-8 rounded-lg bg-emerald-100 dark:bg-emerald-950/40 text-emerald-600 grid place-items-center shrink-0">
@@ -843,7 +843,7 @@ export function KnowledgePage() {
           ))}
         </div>
       ) : loadError ? (
-        <div data-motion="panel" role="alert" className="flex flex-col items-center justify-center rounded-2xl border border-amber-300 bg-amber-50/70 dark:border-amber-900/60 dark:bg-amber-950/20 py-20 px-4 gap-4 text-center">
+        <div role="alert" className="flex flex-col items-center justify-center rounded-2xl border border-amber-300 bg-amber-50/70 dark:border-amber-900/60 dark:bg-amber-950/20 py-20 px-4 gap-4 text-center">
           <AlertTriangle className="h-9 w-9 text-amber-600" />
           <div>
             <p className="text-base font-semibold text-foreground">Knowledge Base gagal dimuat</p>
@@ -854,7 +854,7 @@ export function KnowledgePage() {
           </Button>
         </div>
       ) : items.length === 0 ? (
-        <div data-motion="panel" className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-emerald-200 bg-emerald-50/50 dark:bg-emerald-900/10 dark:border-emerald-800 py-24 gap-4">
+        <div className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-emerald-200 bg-emerald-50/50 dark:bg-emerald-900/10 dark:border-emerald-800 py-24 gap-4">
           <div className="rounded-full bg-emerald-100 dark:bg-emerald-900/40 p-5">
             <BookOpen className="h-10 w-10 text-emerald-600" />
           </div>
@@ -879,7 +879,7 @@ export function KnowledgePage() {
             (item.metadata?.filename || item.metadata?.name || "").toLowerCase().includes(q)
           );
         }).length === 0 ? (
-        <div data-motion="panel" className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed py-16 gap-3 text-center">
+        <div className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed py-16 gap-3 text-center">
           <Search className="h-8 w-8 text-muted-foreground/40" />
           <p className="text-sm font-semibold text-foreground">Tidak ada dokumen yang cocok dengan "{searchQuery}"</p>
           <button
@@ -890,7 +890,7 @@ export function KnowledgePage() {
           </button>
         </div>
       ) : (
-        <div data-motion="group" className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {items.filter((item) => {
             if (!searchQuery.trim()) return true;
             const q = searchQuery.toLowerCase();

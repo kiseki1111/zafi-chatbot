@@ -639,7 +639,7 @@ export function AssistantChatPage() {
   return (
     <div className="flex flex-col flex-1 h-[calc(100dvh-7.5rem)] min-h-0 gap-2">
       {/* ===== Top Status & Whitelist Summary Bar (Patokan: Bot WhatsApp) ===== */}
-      <div data-motion="toolbar" className="flex items-center justify-between gap-2 px-3 py-1.5 bg-card border rounded-xl shadow-2xs shrink-0">
+      <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-card border rounded-xl shadow-2xs shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <div className="h-6 w-6 rounded-md bg-emerald-600 text-white grid place-items-center shrink-0">
             <Bot className="h-3.5 w-3.5" />
@@ -692,7 +692,7 @@ export function AssistantChatPage() {
       </div>
 
       {/* ===== Main 2-Column Layout (Patokan: Bot WhatsApp) ===== */}
-      <div data-motion="group" className="flex-1 flex gap-3 min-h-0">
+      <div className="flex-1 flex gap-3 min-h-0">
         {/* ----- Left: Whitelist Contact List ----- */}
         <Card
           className={cn(

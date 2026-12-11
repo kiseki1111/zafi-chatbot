@@ -133,7 +133,7 @@ export function IntegrationsPage() {
       </div>
 
       {/* Card Utama: Status Koneksi ke Platform ZAF Console */}
-      <Card data-motion="panel" className="border-emerald-500/25 bg-gradient-to-br from-emerald-500/[0.06] via-card to-card shadow-xs">
+      <Card className="border-emerald-500/25 bg-gradient-to-br from-emerald-500/[0.06] via-card to-card shadow-xs">
         <CardContent className="p-5 sm:p-6">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-start gap-4">
@@ -184,7 +184,7 @@ export function IntegrationsPage() {
       </Card>
 
       {/* Kartu Layanan Terhubung */}
-      <div data-motion="group" className="grid md:grid-cols-2 gap-4">
+      <div className="grid md:grid-cols-2 gap-4">
         {/* ZAF HRIS */}
         <Card className="border border-border/80 shadow-xs">
           <CardHeader className="pb-3">

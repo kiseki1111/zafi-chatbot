@@ -81,7 +81,7 @@ export function SettingsPage({ defaultTab = "bot_cs" }: { defaultTab?: string })
   return (
     <div className="space-y-4">
       {/* Header - Compact & Clean */}
-      <div data-motion="toolbar" className="flex items-center gap-2.5 pb-1">
+      <div className="flex items-center gap-2.5 pb-1">
         <div className="h-8.5 w-8.5 rounded-lg bg-emerald-100 dark:bg-emerald-950 text-emerald-600 grid place-items-center shrink-0">
           <Settings className="h-4.5 w-4.5" />
         </div>
@@ -113,16 +113,16 @@ export function SettingsPage({ defaultTab = "bot_cs" }: { defaultTab?: string })
           </TabsTrigger>
         </TabsList>
 
-        <TabsContent data-motion="panel" value="bot_cs" className="space-y-6">
+        <TabsContent value="bot_cs" className="space-y-6">
           <BotSettingsTab />
           <KoneksiWATab />
         </TabsContent>
         {canViewAssistantTab && (
-          <TabsContent data-motion="panel" value="bot_asisten">
+          <TabsContent value="bot_asisten">
             <KoneksiAsistenWATab />
           </TabsContent>
         )}
-        <TabsContent data-motion="panel" value="warna">
+        <TabsContent value="warna">
           <WarnaWebsiteTab />
         </TabsContent>
       </Tabs>

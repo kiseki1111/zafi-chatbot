@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import motion from "./overview-motion.module.css";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -277,28 +276,26 @@ export function OverviewPage() {
 
   return (
     <div className="space-y-5">
-      <div className={`${motion.welcome} rounded-xl border px-4 py-5 sm:px-6 sm:py-7`}>
-        <div className={motion.sky} aria-hidden="true">
-          <i /><i /><i />
-        </div>
-        <div className="relative flex items-center justify-between gap-3">
+      {/* Header */}
+      {/* Welcome Banner - Compact & Clean */}
+      <div className="rounded-xl border bg-card p-4 sm:p-5 shadow-xs">
+        <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="rounded-lg border border-emerald-200/30 bg-emerald-100/10 p-2.5 text-emerald-200 shrink-0">
+            <div className="rounded-lg bg-emerald-100 dark:bg-emerald-950/40 p-2.5 text-emerald-600 shrink-0">
               <Activity className="h-5 w-5" />
             </div>
             <div className="min-w-0">
-              <h1 className="text-lg sm:text-xl font-bold tracking-tight text-white flex items-center gap-1.5">
-                <span className="truncate">Halo, {user?.name?.split(" ")[0]}</span>
-                <Sparkles aria-hidden="true" className="h-4 w-4 text-emerald-200 shrink-0" />
+              <h1 className="text-lg sm:text-xl font-bold tracking-tight text-foreground truncate flex items-center gap-1.5">
+                <span>Halo, {user?.name?.split(" ")[0]}</span>
+                <Sparkles className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
               </h1>
-              <p className="text-xs text-emerald-100 truncate">
+              <p className="text-xs text-muted-foreground truncate">
                 {tenant?.name || "Dasbor Asisten AI"}
               </p>
             </div>
           </div>
           <Button
             onClick={loadAll}
-            aria-label="Refresh dashboard"
             variant="outline"
             className="shrink-0 h-8 text-xs gap-1.5 px-2.5"
             size="sm"
@@ -352,7 +349,7 @@ export function OverviewPage() {
       )}
 
       {/* KPI Cards */}
-      <div className={`${motion.metrics} grid gap-4 grid-cols-1 sm:grid-cols-2 lg:grid-cols-4`}>
+      <div className="grid gap-4 grid-cols-1 sm:grid-cols-2 lg:grid-cols-4">
         <Card className="group hover:-translate-y-1 hover:shadow-md hover:border-emerald-500/40 transition-all duration-200 ease-out cursor-default">
           <CardHeader className="pb-2">
             <div className="flex items-center justify-between">
@@ -441,7 +438,7 @@ export function OverviewPage() {
       </div>
 
       {/* Main content */}
-      <div data-motion="group" className="grid gap-4 lg:grid-cols-3">
+      <div className="grid gap-4 lg:grid-cols-3">
         {/* WhatsApp Sessions */}
         <Card className="lg:col-span-2">
           <CardHeader className="pb-3">
@@ -641,7 +638,7 @@ export function OverviewPage() {
       </div>
 
       {/* Status ringkas bot */}
-      <Card data-motion="panel">
+      <Card>
         <CardContent className="py-4 px-5">
           <div className="flex flex-col sm:flex-row items-start sm:items-center gap-2 sm:gap-3">
             <div className="flex items-center gap-2 text-sm sm:text-sm">

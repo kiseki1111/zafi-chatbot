@@ -452,7 +452,7 @@ export function WaWhitelistPage() {
       </div>
 
       {/* Useful Info Cards (3 focused cards) */}
-      <div data-motion="group" className="grid grid-cols-1 md:grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         <Card className="bg-card/50 shadow-xs">
           <CardContent className="p-4 flex items-start justify-between gap-3">
             <div>
@@ -529,7 +529,7 @@ export function WaWhitelistPage() {
       </div>
 
       {/* Whitelist Table (Ringkas: Nomor WA, Nama, Jabatan, Terakhir Akses, Note, Aksi) */}
-      <Card data-motion="panel" className="border border-border/80 shadow-xs overflow-hidden">
+      <Card className="border border-border/80 shadow-xs overflow-hidden">
         <div className="p-4 border-b border-border/60 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
           <div className="relative flex-1 max-w-sm">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
