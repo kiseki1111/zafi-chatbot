@@ -51,7 +51,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes ffmpeg
       - name: Backend E2E tests
-        run: npm run test:e2e -w rbac-service
+        working-directory: apps/backend
+        run: npx jest --config ./test/jest-e2e.json --runInBand
       - name: Frontend production build and typecheck
         run: npm run build -w nextjs_tailwind_shadcn_ts
 
