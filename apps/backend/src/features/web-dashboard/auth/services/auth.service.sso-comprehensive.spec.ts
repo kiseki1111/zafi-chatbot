@@ -5,6 +5,7 @@ import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { UnauthorizedException, ForbiddenException } from '@nestjs/common';
 import { AuthSource } from '@prisma/client';
+import { ConsoleEntitlementService } from '../../../../core/omnichannel/console-entitlement.service';
 import axios from 'axios';
 import * as bcrypt from 'bcrypt';
 
@@ -56,6 +57,10 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
     get: jest.fn(baseConfigGet),
   };
 
+  const mockConsoleEntitlement = {
+    chatbotEntitlement: jest.fn(),
+  };
+
   beforeAll(async () => {
     localPassHash = await bcrypt.hash('localpass', 4);
   });
@@ -68,6 +73,10 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
     mockPrisma.refreshToken.deleteMany.mockResolvedValue({ count: 0 });
     mockPrisma.refreshToken.findMany.mockResolvedValue([]);
     mockPrisma.auditLog.create.mockResolvedValue({});
+    mockConsoleEntitlement.chatbotEntitlement.mockResolvedValue({
+      allowed: true,
+      limits: {},
+    });
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -75,6 +84,7 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
         JwtService,
         { provide: PrismaService, useValue: mockPrisma },
         { provide: ConfigService, useValue: mockConfigService },
+        { provide: ConsoleEntitlementService, useValue: mockConsoleEntitlement },
       ],
     }).compile();
 
@@ -1371,6 +1381,79 @@ describe('AuthService SSO Comprehensive Scenarios (A-J)', () => {
       expect(first.refreshToken).toBeDefined();
 
       await expect(service.refreshTokens('u1', 'rt-plain-1')).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('refresh uses current Console entitlement instead of the old refresh-token claim', async () => {
+      const tokenHash = await bcrypt.hash('rt-console', 4);
+      mockPrisma.refreshToken.findMany.mockResolvedValueOnce([
+        { id: 'rt-console-row', userId: 'u-console', tokenHash, expiresAt: new Date(Date.now() + 60_000) },
+      ]);
+      mockPrisma.user.findUnique.mockResolvedValueOnce({
+        id: 'u-console',
+        email: 'console@example.test',
+        role: 'manager',
+        authSource: AuthSource.CONSOLE,
+        tenantId: 'tenant-console',
+        deletedAt: null,
+        isActive: true,
+        tenant: { consoleCustomerId: 'cust-console', metadata: {} },
+      });
+      mockConsoleEntitlement.chatbotEntitlement.mockResolvedValueOnce({
+        allowed: false,
+        limits: {},
+      });
+
+      const result = await service.refreshTokens('u-console', 'rt-console');
+      const accessPayload = jwtService.decode(result.accessToken) as any;
+      const refreshPayload = jwtService.decode(result.refreshToken) as any;
+
+      expect(accessPayload.hasSubscription).toBe(false);
+      expect(refreshPayload.hasSubscription).toBeUndefined();
+      expect(mockConsoleEntitlement.chatbotEntitlement).toHaveBeenCalledWith('cust-console');
+    });
+
+    it('keeps the old refresh token when Console entitlement cannot be verified', async () => {
+      const tokenHash = await bcrypt.hash('rt-console-offline', 4);
+      mockPrisma.refreshToken.findMany.mockResolvedValueOnce([
+        { id: 'rt-console-offline-row', userId: 'u-console', tokenHash, expiresAt: new Date(Date.now() + 60_000) },
+      ]);
+      mockPrisma.user.findUnique.mockResolvedValueOnce({
+        id: 'u-console',
+        email: 'console@example.test',
+        role: 'manager',
+        authSource: AuthSource.CONSOLE,
+        tenantId: 'tenant-console',
+        deletedAt: null,
+        isActive: true,
+        tenant: { consoleCustomerId: 'cust-console', metadata: {} },
+      });
+      mockConsoleEntitlement.chatbotEntitlement.mockResolvedValueOnce(null);
+
+      await expect(service.refreshTokens('u-console', 'rt-console-offline'))
+        .rejects.toThrow('Status langganan belum dapat diverifikasi');
+      expect(mockPrisma.refreshToken.delete).not.toHaveBeenCalled();
+      expect(mockPrisma.refreshToken.create).not.toHaveBeenCalled();
+    });
+
+    it('blocks refresh after the tenant trial expires', async () => {
+      const tokenHash = await bcrypt.hash('rt-expired-trial', 4);
+      mockPrisma.refreshToken.findMany.mockResolvedValueOnce([
+        { id: 'rt-expired-trial-row', userId: 'u-trial', tokenHash, expiresAt: new Date(Date.now() + 60_000) },
+      ]);
+      mockPrisma.user.findUnique.mockResolvedValueOnce({
+        id: 'u-trial',
+        email: 'trial@example.test',
+        role: 'manager',
+        authSource: AuthSource.LOCAL_BYPASS,
+        tenantId: 'tenant-trial',
+        deletedAt: null,
+        isActive: true,
+        tenant: { metadata: { isTrial: true, trialExpiresAt: '2020-01-01T00:00:00.000Z' } },
+      });
+
+      await expect(service.refreshTokens('u-trial', 'rt-expired-trial'))
+        .rejects.toThrow('Masa trial 14 hari akun Anda telah berakhir');
+      expect(mockPrisma.refreshToken.delete).not.toHaveBeenCalled();
     });
   });
 

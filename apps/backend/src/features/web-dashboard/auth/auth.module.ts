@@ -4,6 +4,7 @@ import { AuthController } from './controllers/auth.controller';
 import { JwtModule } from '@nestjs/jwt';
 import { PassportModule } from '@nestjs/passport';
 import { JwtStrategy } from './strategies/jwt.strategy';
+import { ConsoleEntitlementService } from '../../../core/omnichannel/console-entitlement.service';
 
 @Module({
   imports: [
@@ -15,7 +16,7 @@ import { JwtStrategy } from './strategies/jwt.strategy';
   //mengatur controller auth
   controllers: [AuthController],
   //mengatur provider auth
-  providers: [AuthService, JwtStrategy],
+  providers: [AuthService, JwtStrategy, ConsoleEntitlementService],
   //mengekspor modul passport dan strategi jwt
   exports: [PassportModule, JwtStrategy],
 })

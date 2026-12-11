@@ -44,6 +44,7 @@ export const createMockPrisma = () => {
       findMany: jest.fn().mockResolvedValue([]),
       create: jest.fn(),
       update: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       count: jest.fn().mockResolvedValue(0),
     },
     product: {
@@ -80,6 +81,8 @@ export const createMockPrisma = () => {
       findFirst: jest.fn(),
       findMany: jest.fn(),
       create: jest.fn(),
+      update: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       count: jest.fn(),
     },
     followUpConfig: {
@@ -87,6 +90,10 @@ export const createMockPrisma = () => {
       findFirst: jest.fn(),
       upsert: jest.fn(),
       update: jest.fn(),
+    },
+    uploadUsage: {
+      upsert: jest.fn().mockResolvedValue({}),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
     platformConfig: {
       findUnique: jest.fn(),

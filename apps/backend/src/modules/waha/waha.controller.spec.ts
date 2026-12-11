@@ -49,6 +49,7 @@ describe('WahaController - Unit Tests (Feature 6 Call Reject & Webhooks)', () =>
     message: {
       create: jest.fn().mockResolvedValue({ id: 'msg-call' }),
       upsert: jest.fn().mockResolvedValue({ id: 'msg-upsert' }),
+      findMany: jest.fn().mockResolvedValue([]),
       updateMany: jest.fn(),
     },
     webhookLog: {
@@ -158,14 +159,44 @@ describe('WahaController - Unit Tests (Feature 6 Call Reject & Webhooks)', () =>
 
       await controller.handleWebhook(payload);
 
-      expect(mockPrismaService.message.upsert).toHaveBeenCalledWith(
+      expect(mockPrismaService.message.create).toHaveBeenCalledWith(
         expect.objectContaining({
-          create: expect.objectContaining({
+          data: expect.objectContaining({
             messageType: 'audio',
             content: 'Mengirim pesan suara',
+            processingState: 'QUEUED',
           }),
         }),
       );
+      expect(mockOmnichannelQueue.enqueue).toHaveBeenCalledWith(
+        expect.objectContaining({
+          inboundMessages: [expect.objectContaining({ id: 'msg-call' })],
+        }),
+      );
+    });
+
+    it('does not queue a duplicate WAHA webhook after the database unique key rejects it', async () => {
+      mockPrismaService.message.create.mockRejectedValueOnce({ code: 'P2002' });
+
+      await controller.handleWebhook({
+        session: 'zafi-cs',
+        event: 'message',
+        payload: {
+          id: 'duplicate-inbound-1',
+          from: '628999888777@c.us',
+          body: 'duplicate delivery',
+        },
+      });
+
+      expect(mockPrismaService.message.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            wahaMessageId: 'duplicate-inbound-1',
+            processingState: 'QUEUED',
+          }),
+        }),
+      );
+      expect(mockOmnichannelQueue.enqueue).not.toHaveBeenCalled();
     });
 
     it('harus mengabaikan echo message.any (fromMe) dengan LID tak teresolusi, tanpa membuat kontak/percakapan hantu', async () => {

@@ -401,123 +401,116 @@ export class WahaController
       this.logger.debug(`[Waha Recovery] Error scanning retry messages: ${e.message}`);
     }
 
-    // 2. Cari pesan customer dari 15 menit terakhir yang belum ada balasan bot sama sekali
-    const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000);
-    const unrepliedConversations = await this.prisma.conversation.findMany({
+    // Persisted claim states make recovery safe across API replicas and restarts.
+    const staleProcessingBefore = new Date(Date.now() - 5 * 60 * 1000);
+    // A crash after reply delivery may have an ambiguous WAHA outcome. Mark it
+    // failed for operator review instead of generating and sending the reply again.
+    await this.prisma.message.updateMany({
       where: {
-        mode: 'bot',
-        AND: assistantExclude,
-        lastMessageAt: { gte: fifteenMinutesAgo },
+        processingState: 'REPLY_STARTED',
+        processingUpdatedAt: { lt: staleProcessingBefore },
+        senderType: 'customer',
+        conversation: { mode: 'bot', AND: assistantExclude },
       },
-      include: {
-        contact: true,
-        messages: {
-          orderBy: { createdAt: 'desc' },
-          take: 1,
-        },
+      data: { processingState: 'FAILED', processingUpdatedAt: new Date() },
+    });
+    await this.prisma.message.updateMany({
+      where: {
+        processingState: 'PROCESSING',
+        processingUpdatedAt: { lt: staleProcessingBefore },
+        senderType: 'customer',
+        conversation: { mode: 'bot', AND: assistantExclude },
       },
+      data: { processingState: 'QUEUED', processingUpdatedAt: new Date() },
     });
 
-    for (const conv of unrepliedConversations) {
-      const lastMsg = conv.messages[0];
-      if (lastMsg && lastMsg.senderType === 'customer' && conv.contact?.phone) {
-        // ponytail: jangan proses ulang pesan yang sudah pernah masuk antrean
-        if (
-          !this.claimInboundMessage(
-            conv.instanceName,
-            lastMsg.wahaMessageId || lastMsg.id,
-          )
-        ) {
-          continue;
-        }
-        this.logger.log(
-          `[Waha Startup Recovery] Memulihkan chat customer belum terbalas di sesi ${conv.instanceName} (${conv.contact.phone}) msgId=${lastMsg.id} len=${lastMsg.content?.length || 0}`,
-        );
+    const queuedMessages = await this.prisma.message.findMany({
+      where: {
+        processingState: 'QUEUED',
+        senderType: 'customer',
+        conversation: {
+          mode: 'bot',
+          AND: assistantExclude,
+          contact: { phone: { not: { contains: 'broadcast' } } },
+        },
+      },
+      include: { conversation: { include: { contact: true } } },
+      orderBy: { createdAt: 'asc' },
+      take: 100,
+    });
 
-        const targetSender = conv.contact.phone.includes('@')
-          ? conv.contact.phone
-          : `${conv.contact.phone}@c.us`;
+    for (const inbound of queuedMessages) {
+      const conv = inbound.conversation;
+      const phone = conv?.contact?.phone;
+      if (!conv || !phone) continue;
 
-        const incomingMessage: IncomingMessage = {
-          senderId: targetSender,
-          text: lastMsg.content,
-          provider: 'WAHA',
-          sessionName: conv.instanceName,
-          replyCallback: async (reply) => {
-            if (reply.text && reply.text.length > 0) {
-              const botMsg = await this.prisma.message.create({
-                data: {
-                  conversationId: conv.id,
-                  senderType: 'bot',
-                  messageType: 'text',
-                  content: reply.text,
-                  status: 'PENDING',
-                },
+      const targetSender = phone.includes('@') ? phone : `${phone}@c.us`;
+      this.logger.log(
+        `[Waha Startup Recovery] Memulihkan pesan inbound ${inbound.id} di sesi ${conv.instanceName}.`,
+      );
+
+      const incomingMessage: IncomingMessage = {
+        senderId: targetSender,
+        text: inbound.content || '',
+        provider: 'WAHA',
+        sessionName: conv.instanceName,
+        inboundMessages: [{ id: inbound.id, text: inbound.content || '' }],
+        replyCallback: async (reply) => {
+          if (!reply.text) return;
+          const botMsg = await this.prisma.message.create({
+            data: {
+              conversationId: conv.id,
+              senderType: 'bot',
+              messageType: 'text',
+              content: reply.text,
+              status: 'PENDING',
+            },
+          });
+          await this.prisma.conversation.update({
+            where: { id: conv.id },
+            data: { lastMessageAt: new Date() },
+          });
+
+          try {
+            const sendRes = await this.wahaService.sendMessage(
+              conv.instanceName,
+              targetSender,
+              reply.text,
+            );
+            if (sendRes?.devGuarded) {
+              await this.prisma.message.update({
+                where: { id: botMsg.id },
+                data: { status: 'ERROR' },
               });
-              await this.prisma.conversation.update({
-                where: { id: conv.id },
-                data: { lastMessageAt: new Date() },
-              });
-
-              try {
-                const sendRes = await this.wahaService.sendMessage(
-                  conv.instanceName,
-                  targetSender,
-                  reply.text,
-                );
-                if (sendRes?.devGuarded) {
-                  await this.prisma.message
-                    .update({
-                      where: { id: botMsg.id },
-                      data: { status: 'ERROR' },
-                    })
-                    .catch(() => null);
-                  return;
-                }
-                const rawId = sendRes?.id?._serialized || sendRes?.id;
-                const sentId = typeof rawId === 'string' && rawId ? rawId : undefined;
-                try {
-                  const confirmed = await this.prisma.message.update({
-                    where: { id: botMsg.id },
-                    data: sentId
-                      ? { wahaMessageId: sentId, status: 'SENT' }
-                      : { status: 'SENT' },
-                  });
-                  ChatStreamService.getInstance()?.emit({
-                    type: 'message',
-                    data: {
-                      conversationId: conv.id,
-                      instanceName: conv.instanceName,
-                      tenantId: conv.contact?.tenantId || null,
-                      message: confirmed,
-                    },
-                  });
-                } catch (e: any) {
-                  // webhook message.any mungkin sudah membuat row dengan id yang sama
-                  if (e.code === 'P2002') {
-                    await this.prisma.message
-                      .delete({ where: { id: botMsg.id } })
-                      .catch(() => null);
-                  } else {
-                    this.logger.error(
-                      `[Waha Recovery] Pesan ${botMsg.id} terkirim ke WAHA tetapi gagal update status SENT di DB: ${e?.message || e}`,
-                    );
-                  }
-                }
-              } catch (e: any) {
-                await this.prisma.message
-                  .update({
-                    where: { id: botMsg.id },
-                    data: { status: 'PENDING_RETRY' },
-                  })
-                  .catch(() => null);
-              }
+              return;
             }
-          },
-        };
-
-        this.omnichannelQueue.enqueue(incomingMessage);
-      }
+            const rawId = sendRes?.id?._serialized || sendRes?.id;
+            const sentId = typeof rawId === 'string' && rawId ? rawId : undefined;
+            const confirmed = await this.prisma.message.update({
+              where: { id: botMsg.id },
+              data: sentId
+                ? { wahaMessageId: sentId, status: 'SENT' }
+                : { status: 'SENT' },
+            });
+            ChatStreamService.getInstance()?.emit({
+              type: 'message',
+              data: {
+                conversationId: conv.id,
+                instanceName: conv.instanceName,
+                tenantId: conv.contact?.tenantId || null,
+                message: confirmed,
+              },
+            });
+          } catch (error: any) {
+            await this.prisma.message.update({
+              where: { id: botMsg.id },
+              data: { status: 'PENDING_RETRY' },
+            }).catch(() => null);
+            throw error;
+          }
+        },
+      };
+      this.omnichannelQueue.enqueue(incomingMessage);
     }
   }
 
@@ -1572,6 +1565,23 @@ export class WahaController
         return { status: 'ignored_self_chat' };
       }
 
+      const isTestSession =
+        sessionName.toLowerCase().includes('test-video') ||
+        sessionName.toLowerCase().includes('silent') ||
+        sessionName.toLowerCase().includes('manual-only');
+      const shouldQueueInbound =
+        !isTestSession &&
+        !isAssistantSession &&
+        (payload.event === 'message' || payload.event === 'message.any') &&
+        !message.fromMe &&
+        isDirectPhone(message.from);
+      const shouldProcessAssistantMessage =
+        isAssistantSession &&
+        (payload.event === 'message' || payload.event === 'message.any') &&
+        !message.fromMe &&
+        isDirectPhone(message.from);
+      let queuedInboundMessage: { id: string } | undefined;
+
       // ponytail: sesi Asisten Personal (`asisten-*` & `hrdSession`) TIDAK pernah menyimpan kontak/pesan ke CRM CS
       if (sessionName && isDirectPhone(rawNumber) && !isAssistantSession) {
         const contactName = message.fromMe
@@ -1726,23 +1736,33 @@ export class WahaController
             ...(storedMediaUrl ? { localMediaUrl: storedMediaUrl } : {}),
           };
 
-          const createdMsg = await this.prisma.message.upsert({
-            where: { wahaMessageId: msgId },
-            update: {
-              status: message.fromMe ? 'SENT' : 'RECEIVED',
-              messageType: finalMessageType,
-              metadata: msgMetadata,
-            },
-            create: {
-              wahaMessageId: msgId,
-              conversationId: conversation.id,
-              senderType: message.fromMe ? 'bot' : 'customer',
-              messageType: finalMessageType,
-              content: message.body || defaultContent,
-              status: message.fromMe ? 'SENT' : 'RECEIVED',
-              metadata: msgMetadata,
-            },
-          });
+          const messageData = {
+            wahaMessageId: msgId,
+            conversationId: conversation.id,
+            senderType: message.fromMe ? 'bot' : 'customer',
+            messageType: finalMessageType,
+            content: message.body || defaultContent,
+            status: message.fromMe ? 'SENT' : 'RECEIVED',
+            metadata: msgMetadata,
+          };
+          const createdMsg = shouldQueueInbound
+            ? await this.prisma.message.create({
+                data: {
+                  ...messageData,
+                  processingState: 'QUEUED',
+                  processingUpdatedAt: new Date(),
+                },
+              })
+            : await this.prisma.message.upsert({
+                where: { wahaMessageId: msgId },
+                update: {
+                  status: message.fromMe ? 'SENT' : 'RECEIVED',
+                  messageType: finalMessageType,
+                  metadata: msgMetadata,
+                },
+                create: messageData,
+              });
+          if (shouldQueueInbound) queuedInboundMessage = { id: createdMsg.id };
 
           // Broadcast SSE incoming customer message to dashboard
           ChatStreamService.getInstance()?.emit({
@@ -1756,32 +1776,19 @@ export class WahaController
           });
         } catch (e) {
           if (e.code === 'P2002') {
+            queuedInboundMessage = undefined;
             this.logger.debug(
               `Concurrent webhook for ${contactNumber}, ignoring unique constraint.`,
             );
           } else {
-            this.logger.warn(`Failed to save message to DB: ${e.message}`);
+            this.logger.error(`Failed to save message to DB: ${e.message}`);
+            throw e;
           }
         }
       }
 
       // Send to Omnichannel Queue (Hanya event 'message' dari nomor pribadi agar AI tidak membalas grup/status)
-      // Abaikan jika sesi adalah sesi pengujian khusus (misal: test-video / silent / no-bot)
-      const isTestSession =
-        sessionName.toLowerCase().includes('test-video') ||
-        sessionName.toLowerCase().includes('silent') ||
-        sessionName.toLowerCase().includes('manual-only');
-
-      if (
-        !isTestSession &&
-        (payload.event === 'message' || payload.event === 'message.any') &&
-        !message.fromMe &&
-        isDirectPhone(message.from) &&
-        this.claimInboundMessage(
-          sessionName,
-          message.id?._serialized || message.id,
-        )
-      ) {
+      if (queuedInboundMessage || shouldProcessAssistantMessage) {
         let text = message.body?.trim() || '';
 
         let quotedText = '';
@@ -1957,6 +1964,9 @@ export class WahaController
           const incomingMessage: IncomingMessage = {
             senderId: sender,
             text: text,
+            ...(queuedInboundMessage
+              ? { inboundMessages: [{ id: queuedInboundMessage.id, text }] }
+              : {}),
             mediaUrls: mediaUrls,
             audioUrl: audioUrl,
             provider: 'WAHA',
@@ -2541,8 +2551,12 @@ export class WahaController
             const hrdSession = this.hrisAssistantRelay?.dedicatedSession();
             if (hrdSession && sessionName === hrdSession) {
               await this.hrisAssistantRelay!.relay(sessionName, sender, text);
-            } else {
+            } else if (queuedInboundMessage) {
               this.omnichannelQueue.enqueue(incomingMessage);
+            } else {
+              this.logger.warn(
+                `[WahaController] Handler Asisten tidak tersedia untuk sesi ${sessionName}; pesan tidak dialihkan ke antrean CS.`,
+              );
             }
           }
         }

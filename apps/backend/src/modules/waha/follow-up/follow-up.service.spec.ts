@@ -28,6 +28,7 @@ describe('FollowUpService', () => {
       findMany: jest.fn(),
       create: jest.fn(),
       update: jest.fn(),
+      updateMany: jest.fn(),
       upsert: jest.fn(),
     },
     whatsappInstance: {
@@ -366,6 +367,75 @@ describe('FollowUpService', () => {
       expect(result.length).toBe(1);
       expect(result[0].contactPhone).toBe('62899999999');
     });
+
+    it('does not schedule a contact while another replica holds a live SENDING lease', async () => {
+      mockPrisma.followUpConfig.findUnique.mockResolvedValue({
+        isEnabled: true,
+        inactivityHours: 24,
+      });
+      mockPrisma.conversation.findMany.mockResolvedValue([
+        {
+          instanceName: 'session-wa',
+          contactId: 'contact-lease',
+          contact: { id: 'contact-lease', phone: '628123456789' },
+          lastMessageAt: new Date(Date.now() - 30 * 3600 * 1000),
+          messages: [{ createdAt: new Date(Date.now() - 30 * 3600 * 1000) }],
+        },
+      ]);
+      mockPrisma.followUp.findMany.mockResolvedValue([
+        {
+          contactId: 'contact-lease',
+          instanceName: 'session-wa',
+          followedUpAt: new Date(0),
+          status: 'SENDING',
+          leaseExpiresAt: new Date(Date.now() + 5 * 60 * 1000),
+        },
+      ]);
+
+      await expect(service.getInactiveContacts(undefined, 'tenant-1')).resolves.toEqual([]);
+    });
+
+    it('does not automatically resend expired or ambiguous follow-up attempts', async () => {
+      mockPrisma.followUpConfig.findUnique.mockResolvedValue({
+        isEnabled: true,
+        inactivityHours: 24,
+      });
+      const inactiveAt = new Date(Date.now() - 30 * 3600 * 1000);
+      mockPrisma.conversation.findMany.mockResolvedValue([
+        {
+          instanceName: 'session-sending',
+          contactId: 'contact-expired-lease',
+          contact: { id: 'contact-expired-lease', phone: '628111' },
+          lastMessageAt: inactiveAt,
+          messages: [{ createdAt: inactiveAt }],
+        },
+        {
+          instanceName: 'session-ambiguous',
+          contactId: 'contact-ambiguous',
+          contact: { id: 'contact-ambiguous', phone: '628222' },
+          lastMessageAt: inactiveAt,
+          messages: [{ createdAt: inactiveAt }],
+        },
+      ]);
+      mockPrisma.followUp.findMany.mockResolvedValue([
+        {
+          contactId: 'contact-expired-lease',
+          instanceName: 'session-sending',
+          status: 'SENDING',
+          followedUpAt: new Date(0),
+          leaseExpiresAt: new Date(Date.now() - 60_000),
+        },
+        {
+          contactId: 'contact-ambiguous',
+          instanceName: 'session-ambiguous',
+          status: 'AMBIGUOUS',
+          followedUpAt: new Date(0),
+          leaseExpiresAt: null,
+        },
+      ]);
+
+      await expect(service.getInactiveContacts(undefined, 'tenant-1')).resolves.toEqual([]);
+    });
   });
 
   describe('sendFollowUp', () => {
@@ -410,6 +480,85 @@ describe('FollowUpService', () => {
       expect(mockPrisma.conversation.update).toHaveBeenCalledWith(
         expect.objectContaining({ where: { id: 'conv-100' } }),
       );
+      expect(mockPrisma.followUp.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          contactId: 'c-100',
+          instanceName: 'zafi-property',
+          status: 'SENDING',
+          leaseExpiresAt: expect.any(Date),
+        }),
+      });
+    });
+
+    it('uses the database claim so a second replica cannot send the same follow-up concurrently', async () => {
+      const contact = { id: 'c-race', phone: '628123456789' };
+      mockPrisma.contact.findUnique.mockResolvedValue(contact);
+      let claimed!: () => void;
+      const claimReady = new Promise<void>((resolve) => { claimed = resolve; });
+      mockPrisma.followUp.create
+        .mockImplementationOnce(async () => {
+          claimed();
+          return { id: 'follow-up-claim' };
+        })
+        .mockRejectedValueOnce(Object.assign(new Error('unique'), { code: 'P2002' }));
+      mockPrisma.followUp.updateMany.mockResolvedValue({ count: 0 });
+      let finishSend!: (value: any) => void;
+      mockWaha.sendMessage.mockImplementationOnce(
+        () => new Promise((resolve) => { finishSend = resolve; }),
+      );
+
+      const first = service.sendFollowUp('628123456789', 'session-wa', 'Hello', 'c-race');
+      await claimReady;
+      const second = await service.sendFollowUp('628123456789', 'session-wa', 'Hello', 'c-race');
+
+      expect(second).toMatchObject({ success: false, skipped: true });
+      expect(mockWaha.sendMessage).toHaveBeenCalledTimes(1);
+      finishSend({ id: 'wa-msg-race' });
+      await expect(first).resolves.toMatchObject({ success: true });
+    });
+
+    it('marks a post-send persistence failure ambiguous and excludes it from automatic retry', async () => {
+      const contact = { id: 'c-ambiguous', phone: '628123456789' };
+      mockPrisma.contact.findUnique.mockResolvedValue(contact);
+      mockPrisma.followUp.create.mockResolvedValue({ id: 'follow-up-claim' });
+      mockPrisma.followUp.update.mockRejectedValueOnce(new Error('DB unavailable'));
+      mockPrisma.followUp.updateMany.mockResolvedValue({ count: 1 });
+
+      await expect(
+        service.sendFollowUp('628123456789', 'session-wa', 'Hello', 'c-ambiguous'),
+      ).resolves.toMatchObject({ success: false });
+
+      expect(mockWaha.sendMessage).toHaveBeenCalledTimes(1);
+      expect(mockPrisma.followUp.updateMany).toHaveBeenCalledWith({
+        where: {
+          contactId: 'c-ambiguous',
+          instanceName: 'session-wa',
+          status: 'SENDING',
+        },
+        data: { status: 'AMBIGUOUS', leaseExpiresAt: null },
+      });
+    });
+
+    it('does not reclaim an ambiguous row from another replica', async () => {
+      const contact = { id: 'c-existing-ambiguous', phone: '628123456789' };
+      mockPrisma.contact.findUnique.mockResolvedValue(contact);
+      mockPrisma.followUp.create.mockRejectedValueOnce(
+        Object.assign(new Error('unique'), { code: 'P2002' }),
+      );
+      mockPrisma.followUp.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(
+        service.sendFollowUp('628123456789', 'session-wa', 'Hello', 'c-existing-ambiguous'),
+      ).resolves.toMatchObject({ success: false, skipped: true });
+
+      expect(mockPrisma.followUp.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            status: { in: ['SENT', 'FAILED'] },
+          }),
+        }),
+      );
+      expect(mockWaha.sendMessage).not.toHaveBeenCalled();
     });
   });
 

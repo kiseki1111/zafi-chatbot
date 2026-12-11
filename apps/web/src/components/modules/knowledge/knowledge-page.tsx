@@ -1353,7 +1353,7 @@ export function KnowledgePage() {
               {previewItem.metadata?.url && (
                 <div className="space-y-2">
                   <div className="rounded-2xl border bg-black/5 dark:bg-black/30 overflow-hidden flex items-center justify-center p-2">
-                    {previewItem.metadata.mediaType === "video" || /\.(mov|mp4|webm|mkv)$/i.test(previewItem.metadata.url) ? (
+                    {previewItem.metadata.mediaType === "video" || /\.(mov|mp4|webm|mkv)$/i.test(previewItem.metadata.filename || previewItem.metadata.url) ? (
                       <video
                         controls
                         preload="metadata"
@@ -1361,13 +1361,13 @@ export function KnowledgePage() {
                         src={previewItem.metadata.url}
                         className="w-full max-h-80 rounded-xl bg-black"
                       />
-                    ) : previewItem.metadata.mediaType === "image" || /\.(jpe?g|png|webp|gif|bmp)$/i.test(previewItem.metadata.url) ? (
+                    ) : previewItem.metadata.mediaType === "image" || /\.(jpe?g|png|webp|gif|bmp)$/i.test(previewItem.metadata.filename || previewItem.metadata.url) ? (
                       <img
                         src={previewItem.metadata.url}
                         alt={previewItem.title}
                         className="w-full max-h-80 object-contain rounded-xl"
                       />
-                    ) : previewItem.metadata.mediaType === "pdf" || /\.pdf$/i.test(previewItem.metadata.url) ? (
+                    ) : previewItem.metadata.mediaType === "pdf" || /\.pdf$/i.test(previewItem.metadata.filename || previewItem.metadata.url) ? (
                       <div className="w-full py-8 px-4 flex flex-col items-center justify-center text-center gap-3 bg-gradient-to-br from-amber-500/10 via-amber-500/5 to-transparent rounded-xl">
                         <div className="h-14 w-14 rounded-2xl bg-amber-500/20 text-amber-600 dark:text-amber-400 grid place-items-center shadow-xs">
                           <FileText className="h-7 w-7" />

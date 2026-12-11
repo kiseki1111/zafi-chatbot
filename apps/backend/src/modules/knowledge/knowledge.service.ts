@@ -6,6 +6,8 @@ import {
   BadRequestException,
   ConflictException,
   NotFoundException,
+  OnModuleInit,
+  PayloadTooLargeException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../core/prisma/prisma.service';
@@ -20,15 +22,22 @@ import * as mammoth from 'mammoth';
 import * as xlsx from 'xlsx';
 const sharp = require('sharp');
 import * as fs from 'fs';
-import { join } from 'path';
+import { basename, join, resolve, sep } from 'path';
+import { randomUUID } from 'crypto';
 import { exec } from 'child_process';
 import { promisify } from 'util';
 import { isFeatureAllowed } from '../../features/web-dashboard/tenant/tenant.service';
+import {
+  assertUploadDiskReserve,
+  reserveTenantUploadBytes,
+  releaseTenantUploadBytes,
+  UploadReservation,
+} from '../../common/upload-quota';
 
 const execAsync = promisify(exec);
 
 @Injectable()
-export class KnowledgeService {
+export class KnowledgeService implements OnModuleInit {
   private readonly logger = new Logger(KnowledgeService.name);
 
   constructor(
@@ -40,6 +49,100 @@ export class KnowledgeService {
     private readonly visionModel?: string,
   ) {}
 
+  private privateStorageRoot() {
+    return resolve(process.cwd(), 'uploads-private', 'knowledge');
+  }
+
+  private privateFilePath(fileKey: string) {
+    const root = this.privateStorageRoot();
+    const fullPath = resolve(root, fileKey);
+    if (fullPath !== root && !fullPath.startsWith(`${root}${sep}`)) {
+      throw new NotFoundException('Knowledge file not found');
+    }
+    return fullPath;
+  }
+
+  private privateFileUrl(id: string, tenantId: string) {
+    return `/api/v1/knowledge/${encodeURIComponent(id)}/file?tenantId=${encodeURIComponent(tenantId)}`;
+  }
+
+  async onModuleInit() {
+    // Move legacy knowledge documents out of the publicly served /uploads folder.
+    const legacyFiles = (await this.prisma.knowledgeBase.findMany({
+      where: {
+        metadata: {
+          path: ['url'],
+          string_starts_with: '/uploads/',
+        },
+      },
+      select: { id: true, tenantId: true, metadata: true },
+    })) || [];
+
+    for (const item of legacyFiles) {
+      const metadata = (item.metadata as Record<string, any>) || {};
+      if (metadata.type !== 'file') continue;
+      if (metadata.fileKey) {
+        if (String(metadata.url || '').startsWith('/uploads/')) {
+          await this.prisma.knowledgeBase.update({
+            where: { id: item.id },
+            data: { metadata: { ...metadata, url: this.privateFileUrl(item.id, item.tenantId || '') } },
+          });
+        }
+        continue;
+      }
+
+      const safeName = basename(String(metadata.filename || metadata.url?.slice(9) || 'document'));
+      const tenantFolder = String(item.tenantId || 'orphaned').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const fileKey = `${tenantFolder}/${item.id}-${safeName}`;
+      const source = resolve(process.cwd(), 'uploads', basename(String(metadata.url).slice('/uploads/'.length)));
+      const destination = this.privateFilePath(fileKey);
+      fs.mkdirSync(join(this.privateStorageRoot(), tenantFolder), { recursive: true });
+
+      try {
+        if (fs.existsSync(source)) fs.renameSync(source, destination);
+        if (!fs.existsSync(destination)) {
+          this.logger.warn(`Legacy knowledge file ${item.id} is missing; disabling public URL.`);
+        }
+      } catch (error: any) {
+        // Another replica may have moved the same file already.
+        if (!fs.existsSync(destination)) {
+          this.logger.warn(`Could not privatize legacy knowledge file ${item.id}: ${error.message}`);
+          continue;
+        }
+      }
+
+      await this.prisma.knowledgeBase.update({
+        where: { id: item.id },
+        data: {
+          metadata: {
+            ...metadata,
+            ...(fs.existsSync(destination) ? { fileKey } : {}),
+            url: this.privateFileUrl(item.id, item.tenantId || ''),
+          },
+        },
+      });
+    }
+  }
+
+  async getPrivateFilePath(id: string, tenantId: string) {
+    const item = await this.prisma.knowledgeBase.findFirst({
+      where: { id, tenantId },
+      select: { metadata: true },
+    });
+    const fileKey = (item?.metadata as any)?.fileKey;
+    if (!fileKey) throw new NotFoundException('Knowledge file not found');
+    const filePath = this.privateFilePath(fileKey);
+    if (!fs.existsSync(filePath)) throw new NotFoundException('Knowledge file not found');
+    return filePath;
+  }
+
+  private responseMetadata(id: string, tenantId: string | null, value: unknown) {
+    const metadata = { ...((value as Record<string, any>) || {}) };
+    if (metadata.fileKey && tenantId) metadata.url = this.privateFileUrl(id, tenantId);
+    delete metadata.fileKey;
+    return metadata;
+  }
+
   async findAll(tenantId: string) {
     const items = await this.prisma.knowledgeBase.findMany({
       where: { tenantId },
@@ -50,7 +153,7 @@ export class KnowledgeService {
       id: item.id,
       title: (item.metadata as any)?.title || 'Untitled',
       content: item.content,
-      metadata: item.metadata,
+      metadata: this.responseMetadata(item.id, item.tenantId, item.metadata),
       tenantId: item.tenantId,
       createdAt: item.createdAt,
       updatedAt: item.updatedAt,
@@ -70,7 +173,7 @@ export class KnowledgeService {
       id: item.id,
       title: (item.metadata as any)?.title || 'Untitled',
       content: item.content,
-      metadata: item.metadata,
+      metadata: this.responseMetadata(item.id, item.tenantId, item.metadata),
       tenantId: item.tenantId,
       createdAt: item.createdAt,
       updatedAt: item.updatedAt,
@@ -367,25 +470,60 @@ Tugas Anda:
       }
     }
 
-    const content = await this.processFile(file);
+    if (!file?.buffer) {
+      throw new BadRequestException('Uploaded file content is missing');
+    }
+
+    // Reserve before OCR / disk writes so rejected uploads do not consume AI
+    // work or briefly exceed the tenant's storage quota.
+    const fileSize = file.size > 0 ? file.size : file.buffer.byteLength;
+    const reservation = await reserveTenantUploadBytes(
+      this.prisma,
+      tenantId,
+      fileSize,
+    );
     const finalTitle = title || file.originalname;
 
-    // Simpan salinan file ke folder uploads agar dapat dilihat / diunduh pengguna di modal preview
-    let relativeUrl: string | undefined = undefined;
-    if (file.buffer) {
-      try {
-        const uploadPath = join(process.cwd(), 'uploads');
-        if (!fs.existsSync(uploadPath)) {
-          fs.mkdirSync(uploadPath, { recursive: true });
-        }
-        const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
-        const cleanName = file.originalname.replace(/[^a-zA-Z0-9.-]/g, '_');
-        const filename = `${uniqueSuffix}-${cleanName}`;
-        fs.writeFileSync(join(uploadPath, filename), file.buffer);
-        relativeUrl = `/uploads/${filename}`;
-      } catch (e: any) {
-        this.logger.warn(`Could not save file copy to uploads: ${e.message}`);
+    // Check the shared volume before spending time or AI credits on OCR.
+    const tenantFolder = tenantId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const cleanName = basename(file.originalname).replace(/[^a-zA-Z0-9.-]/g, '_');
+    const fileKey = `${tenantFolder}/${randomUUID()}-${cleanName}`;
+    const privatePath = this.privateFilePath(fileKey);
+    const privateRoot = this.privateStorageRoot();
+    try {
+      fs.mkdirSync(privateRoot, { recursive: true });
+      assertUploadDiskReserve(join(privateRoot, 'upload-reservation.check'));
+    } catch (error: any) {
+      await releaseTenantUploadBytes(this.prisma, reservation).catch(() => null);
+      if (error instanceof PayloadTooLargeException) throw error;
+      this.logger.error(`Could not prepare private knowledge storage: ${error.message}`);
+      throw new BadRequestException('Could not securely store uploaded file');
+    }
+
+    let content: string;
+    try {
+      content = await this.processFile(file);
+    } catch (error) {
+      await releaseTenantUploadBytes(this.prisma, reservation).catch(() => null);
+      throw error;
+    }
+
+    // Knowledge source documents may contain sensitive customer/business data.
+    // Store them outside the publicly served uploads directory.
+    try {
+      fs.mkdirSync(join(privateRoot, tenantFolder), { recursive: true });
+      fs.writeFileSync(privatePath, file.buffer, { flag: 'wx' });
+    } catch (error: any) {
+      await releaseTenantUploadBytes(this.prisma, reservation).catch(() => null);
+      if (fs.existsSync(privatePath)) fs.unlinkSync(privatePath);
+      if (
+        error instanceof BadRequestException ||
+        error instanceof PayloadTooLargeException
+      ) {
+        throw error;
       }
+      this.logger.error(`Could not save private knowledge file: ${error.message}`);
+      throw new BadRequestException('Could not securely store uploaded file');
     }
 
     try {
@@ -397,7 +535,7 @@ Tugas Anda:
             title: finalTitle,
             type: 'file',
             filename: file.originalname,
-            url: relativeUrl,
+            ...(fileKey ? { fileKey } : {}),
           },
         },
       });
@@ -409,12 +547,16 @@ Tugas Anda:
         id: result.id,
         title: finalTitle,
         content,
-        metadata: result.metadata,
+        metadata: this.responseMetadata(result.id, tenantId, result.metadata),
         tenantId,
         createdAt: result.createdAt,
         updatedAt: result.updatedAt,
       };
     } catch (error: any) {
+      await releaseTenantUploadBytes(this.prisma, reservation).catch(() => null);
+      if (privatePath && fs.existsSync(privatePath)) {
+        fs.unlinkSync(privatePath);
+      }
       console.error('DB Insert Error:', error);
       throw new BadRequestException('Database insert failed: ' + error.message);
     }
@@ -450,8 +592,13 @@ Tugas Anda:
       file.originalname.replace(/\.[^/.]+$/, '').replace(/[-_]/g, ' ');
     const cleanDesc = (description || '').trim();
 
-    if (isVideo && file.path) {
-      this.optimizeVideoInBackground(file.path, file.originalname);
+    let reservation: UploadReservation | null = null;
+    try {
+      if (file.path) assertUploadDiskReserve(file.path);
+      reservation = await reserveTenantUploadBytes(this.prisma, tenantId, file.size);
+    } catch (error) {
+      if (file.path && fs.existsSync(file.path)) fs.unlinkSync(file.path);
+      throw error;
     }
 
     const host = req?.get
@@ -498,6 +645,10 @@ ${cleanDesc ? `Keterangan: ${cleanDesc}` : ''}`.trim();
         },
       });
 
+      if (isVideo && file.path) {
+        this.optimizeVideoInBackground(file.path, file.originalname);
+      }
+
       this.dataAgentService
         .syncKnowledgeBase(tenantId)
         .catch((e) => this.logger.warn(`Knowledge sync warning: ${e.message}`));
@@ -515,6 +666,8 @@ ${cleanDesc ? `Keterangan: ${cleanDesc}` : ''}`.trim();
         updatedAt: result.updatedAt,
       };
     } catch (error: any) {
+      await releaseTenantUploadBytes(this.prisma, reservation).catch(() => null);
+      if (file.path && fs.existsSync(file.path)) fs.unlinkSync(file.path);
       this.logger.error('DB Insert Error:', error?.stack || error?.message);
       throw new BadRequestException('Database insert failed: ' + error.message);
     }
@@ -588,11 +741,24 @@ ${cleanDesc ? `Keterangan: ${cleanDesc}` : ''}`.trim();
   }
 
   async remove(id: string, tenantId: string) {
-    await this.findOne(id, tenantId); // ensure it exists
+    const existing = await this.prisma.knowledgeBase.findFirst({
+      where: { id, tenantId },
+      select: { metadata: true },
+    });
+    if (!existing) throw new NotFoundException('Knowledge not found');
 
     await this.prisma.knowledgeBase.deleteMany({
       where: { id, tenantId },
     });
+    const fileKey = (existing.metadata as any)?.fileKey;
+    if (fileKey) {
+      try {
+        const filePath = this.privateFilePath(fileKey);
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      } catch (error: any) {
+        this.logger.warn(`Could not remove private knowledge file: ${error.message}`);
+      }
+    }
 
     // Sinkronisasi ulang vector knowledge agar data lama terhapus dari vector_knowledge
     this.dataAgentService
@@ -769,7 +935,7 @@ Format respon WAJIB berupa JSON valid:
     const siteplanTopics = topics.filter((t) => t.target === 'siteplan');
     const destinationIds = [...new Set(siteplanTopics.map((t) => t.targetGroupId!))];
 
-    const createdKnowledgeItems = await this.prisma.$transaction(
+    const splitResult = await this.prisma.$transaction(
       async (tx) => {
         const source = await tx.knowledgeBase.findFirst({ where: { id, tenantId } });
         if (!source) throw new NotFoundException('Knowledge not found');
@@ -819,7 +985,10 @@ Format respon WAJIB berupa JSON valid:
         if (!keepOriginal) {
           await tx.knowledgeBase.deleteMany({ where: { id, tenantId } });
         }
-        return items;
+        return {
+          items,
+          sourceFileKey: (source.metadata as any)?.fileKey as string | undefined,
+        };
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     ).catch((error) => {
@@ -828,6 +997,15 @@ Format respon WAJIB berupa JSON valid:
       }
       throw error;
     });
+
+    if (!keepOriginal && splitResult.sourceFileKey) {
+      try {
+        const sourceFilePath = this.privateFilePath(splitResult.sourceFileKey);
+        if (fs.existsSync(sourceFilePath)) fs.unlinkSync(sourceFilePath);
+      } catch (error: any) {
+        this.logger.warn(`Could not remove split source file: ${error.message}`);
+      }
+    }
 
     // 4. Sync vector knowledge di background
     this.dataAgentService
@@ -838,10 +1016,10 @@ Format respon WAJIB berupa JSON valid:
       success: true,
       originalId: id,
       deletedOriginal: !keepOriginal,
-      count: createdKnowledgeItems.length + siteplanTopics.length,
-      knowledgeCount: createdKnowledgeItems.length,
+      count: splitResult.items.length + siteplanTopics.length,
+      knowledgeCount: splitResult.items.length,
       siteplanCount: siteplanTopics.length,
-      items: createdKnowledgeItems.map((ci) => ({
+      items: splitResult.items.map((ci) => ({
         id: ci.id,
         title: (ci.metadata as any)?.title || 'Untitled',
         content: ci.content,

@@ -3,11 +3,12 @@ import { NestExpressApplication } from '@nestjs/platform-express';
 import { join } from 'path';
 import * as fs from 'fs';
 import { AppModule } from './app.module';
-import { ForbiddenException, ValidationPipe } from '@nestjs/common';
+import { ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { TransformInterceptor } from './common/interceptors/transform.interceptor';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 import helmet from 'helmet';
+import { isCorsOriginAllowed, parseAllowedOrigins, rejectCorsOrigin } from './common/cors-origin-policy';
 
 async function bootstrap() {
   if (!process.env.DATABASE_URL) {
@@ -91,32 +92,17 @@ async function bootstrap() {
     app.use(helmet());
   }
   // 2. Mengaktifkan CORS aman: hanya izinkan origin resmi dan localhost dev
-  const allowedOrigins = (
-    process.env.CORS_ORIGIN ||
-    process.env.FRONTEND_URL ||
-    'http://localhost:3000,http://localhost:3001,https://app.zafii.tech,https://zafii.tech'
-  )
-    .split(',')
-    .map((o) => o.trim())
-    .filter(Boolean);
+  const allowedOrigins = parseAllowedOrigins(
+    process.env.CORS_ORIGIN,
+    process.env.FRONTEND_URL,
+  );
 
   app.enableCors({
     origin: (origin, callback) => {
-      // Izinkan request tanpa origin (seperti mobile apps, curl, server-to-server webhook)
-      if (!origin) return callback(null, true);
-      if (allowedOrigins.includes(origin) || allowedOrigins.includes('*')) {
+      if (isCorsOriginAllowed(origin, allowedOrigins, process.env.NODE_ENV)) {
         return callback(null, true);
       }
-      // Di mode dev, izinkan semua origin localhost
-      if (
-        process.env.NODE_ENV !== 'production' &&
-        /^https?:\/\/localhost(:\d+)?$/.test(origin)
-      ) {
-        return callback(null, true);
-      }
-      return callback(
-        new ForbiddenException(`CORS origin not allowed: ${origin}`),
-      );
+      return callback(rejectCorsOrigin(origin || 'unknown'));
     },
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
     credentials: true,

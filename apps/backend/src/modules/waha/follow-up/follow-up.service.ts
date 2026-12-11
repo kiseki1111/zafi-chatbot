@@ -142,26 +142,38 @@ export class FollowUpService {
         contactId: { in: contactIds },
         ...(instanceName ? { instanceName } : {}),
       },
-      select: { contactId: true, instanceName: true, followedUpAt: true },
+      select: {
+        contactId: true,
+        instanceName: true,
+        followedUpAt: true,
+        status: true,
+        leaseExpiresAt: true,
+      },
     });
 
-    const followedUpMap = new Map<string, Date | null>();
+    const followedUpMap = new Map<string, (typeof followedUp)[number]>();
     for (const f of followedUp) {
-      followedUpMap.set(
-        `${f.contactId}:${f.instanceName}`,
-        f.followedUpAt || null,
-      );
+      followedUpMap.set(`${f.contactId}:${f.instanceName}`, f);
     }
 
     return conversations
       .filter((c) => {
-        const lastFollowUpDate = followedUpMap.get(
+        const followUp = followedUpMap.get(
           `${c.contactId}:${c.instanceName}`,
         );
-        if (lastFollowUpDate === undefined) return true;
-        if (lastFollowUpDate === null) return false;
-        const lastCustomerMessage = c.messages[0];
-        return !!lastCustomerMessage && lastCustomerMessage.createdAt > lastFollowUpDate;
+        if (!followUp) return true;
+        // A process can die after WAHA accepts a send but before its ACK is
+        // persisted. Never automatically resend an expired SENDING lease or an
+        // AMBIGUOUS attempt; these need reconciliation to avoid customer spam.
+        if (followUp.status === 'SENDING' || followUp.status === 'AMBIGUOUS') {
+          return false;
+        }
+        if (followUp.status && followUp.status !== 'SENT') return true;
+        const lastCustomerMessage = c.messages?.[0];
+        return (
+          !!lastCustomerMessage &&
+          lastCustomerMessage.createdAt > followUp.followedUpAt
+        );
       })
       .map((c) => ({
         contactId: c.contactId,
@@ -224,15 +236,10 @@ Bahasa: Indonesia. Maksimal 2 emoji. Tanpa markdown.`;
     text: string,
     contactId?: string,
   ) {
+    let contact: any = null;
+    let claimed = false;
     try {
-      const sendResult = await this.wahaService.sendMessage(
-        instanceName,
-        contactPhone,
-        text,
-      );
-
       const cleanPhone = (contactPhone || '').replace(/[^0-9]/g, '');
-      let contact: any = null;
       if (contactId) {
         try {
           contact = await this.prisma.contact.findUnique({
@@ -265,27 +272,67 @@ Bahasa: Indonesia. Maksimal 2 emoji. Tanpa markdown.`;
         throw new Error(`Contact not found for phone: ${contactPhone}`);
       }
 
-      // 1. Catat ke tabel follow_ups
+      // Claim the unique contact/session row before calling WAHA. The database
+      // conditional update is the cross-replica lock; the in-memory map only
+      // prevents duplicate batches in this process.
+      const claimTime = new Date();
+      const leaseExpiresAt = new Date(claimTime.getTime() + 15 * 60 * 1000);
       try {
         await this.prisma.followUp.create({
           data: {
             contactId: contact.id,
             instanceName,
+            status: 'SENDING',
+            followedUpAt: new Date(0),
+            leaseExpiresAt,
           },
         });
-      } catch {
-        await this.prisma.followUp
-          .update({
-            where: {
-              contactId_instanceName: {
-                contactId: contact.id,
-                instanceName,
-              },
-            },
-            data: { followedUpAt: new Date() },
-          })
-          .catch(() => null);
+        claimed = true;
+      } catch (error: any) {
+        if (error?.code !== 'P2002') throw error;
+        const result = await this.prisma.followUp.updateMany({
+          where: {
+            contactId: contact.id,
+            instanceName,
+            status: { in: ['SENT', 'FAILED'] },
+          },
+          data: {
+            status: 'SENDING',
+            followedUpAt: new Date(0),
+            leaseExpiresAt,
+          },
+        });
+        claimed = result.count === 1;
       }
+      if (!claimed) return { success: false, skipped: true, reason: 'already_claimed' };
+
+      const sendResult = await this.wahaService.sendMessage(
+        instanceName,
+        contactPhone,
+        text,
+      );
+      if (sendResult?.devGuarded) {
+        await this.prisma.followUp.update({
+          where: {
+            contactId_instanceName: {
+              contactId: contact.id,
+              instanceName,
+            },
+          },
+          data: { status: 'FAILED', leaseExpiresAt: null },
+        });
+        return { success: false, error: 'WhatsApp message was not sent' };
+      }
+      const sentAt = new Date();
+      await this.prisma.followUp.update({
+        where: {
+          contactId_instanceName: {
+            contactId: contact.id,
+            instanceName,
+          },
+        },
+        data: { status: 'SENT', followedUpAt: sentAt, leaseExpiresAt: null },
+      });
 
       // 2. Sinkronkan ke percakapan (conversation) agar terupdate di panel monitoring chatbot
       let conversation: any = null;
@@ -311,14 +358,13 @@ Bahasa: Indonesia. Maksimal 2 emoji. Tanpa markdown.`;
         } catch {}
       }
 
-      const now = new Date();
       if (!conversation) {
         try {
           conversation = await this.prisma.conversation.create({
             data: {
               instanceName,
               contactId: contact.id,
-              lastMessageAt: now,
+              lastMessageAt: sentAt,
               status: 'OPEN',
             },
           });
@@ -327,7 +373,7 @@ Bahasa: Indonesia. Maksimal 2 emoji. Tanpa markdown.`;
         try {
           await this.prisma.conversation.update({
             where: { id: conversation.id },
-            data: { lastMessageAt: now },
+            data: { lastMessageAt: sentAt },
           });
         } catch {}
       }
@@ -354,7 +400,7 @@ Bahasa: Indonesia. Maksimal 2 emoji. Tanpa markdown.`;
               metadata: {
                 isFollowUp: true,
                 source: 'automated_follow_up',
-                followUpAt: now.toISOString(),
+                followUpAt: sentAt.toISOString(),
               },
             },
           });
@@ -381,6 +427,18 @@ Bahasa: Indonesia. Maksimal 2 emoji. Tanpa markdown.`;
       this.logger.log(`Follow-up sent to ${contactPhone} on ${instanceName}`);
       return { success: true };
     } catch (e) {
+      if (claimed && contact?.id) {
+        // A timeout or persistence error can mean WAHA accepted the send but
+        // the response never reached this process. Require reconciliation.
+        await this.prisma.followUp.updateMany({
+          where: {
+            contactId: contact.id,
+            instanceName,
+            status: 'SENDING',
+          },
+          data: { status: 'AMBIGUOUS', leaseExpiresAt: null },
+        }).catch(() => null);
+      }
       this.logger.error(
         `Failed to send follow-up to ${contactPhone}: ${e.message}`,
       );
@@ -534,7 +592,7 @@ Bahasa: Indonesia. Maksimal 2 emoji. Tanpa markdown.`;
   }
 
   async getStats(tenantId?: string) {
-    const where = await this.buildCsInstanceWhere(tenantId);
+    const where = { ...(await this.buildCsInstanceWhere(tenantId)), status: 'SENT' };
 
     const totalFollowUps = await this.prisma.followUp.count({ where });
     const inactiveContacts = await this.getInactiveContacts(
@@ -549,7 +607,7 @@ Bahasa: Indonesia. Maksimal 2 emoji. Tanpa markdown.`;
   }
 
   async getHistory(skip = 0, take = 50, tenantId?: string) {
-    const where = await this.buildCsInstanceWhere(tenantId);
+    const where = { ...(await this.buildCsInstanceWhere(tenantId)), status: 'SENT' };
 
     const [followUps, total] = await Promise.all([
       this.prisma.followUp.findMany({

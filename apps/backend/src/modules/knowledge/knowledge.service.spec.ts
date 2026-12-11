@@ -3,11 +3,20 @@ import { KnowledgeService } from './knowledge.service';
 import { PrismaService } from '../../core/prisma/prisma.service';
 import { OPENAI_CLIENT } from '../../core/openai/openai.module';
 import { DataAgentService } from '../../features/knowledge-ingest/data-agent.service';
-import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+  PayloadTooLargeException,
+} from '@nestjs/common';
+import * as fs from 'fs';
+import { join } from 'path';
+import { randomUUID } from 'crypto';
 const sharp = require('sharp');
 
 describe('KnowledgeService', () => {
   let service: KnowledgeService;
+  let cleanupPaths: string[] = [];
 
   const mockPrismaService = {
     $transaction: jest.fn(),
@@ -27,6 +36,10 @@ describe('KnowledgeService', () => {
     tenant: {
       findUnique: jest.fn(),
       findFirst: jest.fn(),
+    },
+    uploadUsage: {
+      upsert: jest.fn().mockResolvedValue({}),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
   };
 
@@ -48,6 +61,7 @@ describe('KnowledgeService', () => {
 
   beforeEach(async () => {
     jest.clearAllMocks();
+    cleanupPaths = [];
     mockPrismaService.$transaction.mockImplementation(async (run) => run(mockPrismaService));
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -59,6 +73,12 @@ describe('KnowledgeService', () => {
     }).compile();
 
     service = module.get<KnowledgeService>(KnowledgeService);
+  });
+
+  afterEach(() => {
+    for (const filePath of cleanupPaths) {
+      fs.rmSync(filePath, { recursive: true, force: true });
+    }
   });
 
   it('should be defined', () => {
@@ -144,7 +164,25 @@ describe('KnowledgeService', () => {
   });
 
   describe('createFile', () => {
+    it('rejects a quota-exhausted document before OCR or private storage', async () => {
+      mockPrismaService.uploadUsage.updateMany.mockResolvedValueOnce({ count: 0 });
+      const processFile = jest.spyOn(service, 'processFile');
+      const file = {
+        originalname: 'policy.pdf',
+        buffer: Buffer.from('sample pdf payload'),
+        size: 18,
+      } as Express.Multer.File;
+
+      await expect(service.createFile('tenant-full', file)).rejects.toBeInstanceOf(
+        PayloadTooLargeException,
+      );
+
+      expect(processFile).not.toHaveBeenCalled();
+      expect(mockPrismaService.knowledgeBase.create).not.toHaveBeenCalled();
+    });
+
     it('menyimpan dokumen gambar ke knowledge base dan melakukan sync vector', async () => {
+      const tenantId = `tenant-test-${randomUUID()}`;
       const imgBuffer = await sharp({
         create: {
           width: 100,
@@ -159,6 +197,7 @@ describe('KnowledgeService', () => {
       const mockFile = {
         originalname: 'dokumen-kpr.jpeg',
         buffer: imgBuffer,
+        size: imgBuffer.length,
       } as Express.Multer.File;
 
       mockOpenAIClient.chat.completions.create.mockResolvedValueOnce({
@@ -174,25 +213,37 @@ describe('KnowledgeService', () => {
       mockPrismaService.knowledgeBase.create.mockResolvedValueOnce({
         id: 'kb-img-1',
         content: 'Teks hasil ekstraksi dokumen KPR',
-        tenantId: 'tenant-123',
+        tenantId,
         metadata: {
           title: 'Syarat KPR',
           type: 'file',
           filename: 'dokumen-kpr.jpeg',
+          fileKey: `${tenantId}/stored-file`,
         },
         createdAt: new Date(),
         updatedAt: new Date(),
       });
 
       const res = await service.createFile(
-        'tenant-123',
+        tenantId,
         mockFile,
         'Syarat KPR',
       );
       expect(res.id).toBe('kb-img-1');
       expect(res.content).toBe('Teks hasil ekstraksi dokumen KPR');
+      expect(res.metadata.url).toBe(
+        `/api/v1/knowledge/kb-img-1/file?tenantId=${tenantId}`,
+      );
+      const fileKey = mockPrismaService.knowledgeBase.create.mock.calls[0][0].data.metadata.fileKey;
+      cleanupPaths.push(join(process.cwd(), 'uploads-private', 'knowledge', tenantId));
+      expect(fileKey).toContain(tenantId);
+      expect(mockPrismaService.uploadUsage.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: { bytesUsed: { increment: BigInt(imgBuffer.length) } },
+        }),
+      );
       expect(mockDataAgentService.syncKnowledgeBase).toHaveBeenCalledWith(
-        'tenant-123',
+        tenantId,
       );
     });
 
@@ -253,6 +304,56 @@ describe('KnowledgeService', () => {
     });
   });
 
+  describe('private document access', () => {
+    it('moves legacy knowledge files out of public uploads during startup', async () => {
+      const tenantId = `tenant-test-${randomUUID()}`;
+      const legacyFilename = `legacy-${randomUUID()}.pdf`;
+      const publicPath = join(process.cwd(), 'uploads', legacyFilename);
+      const privateFolder = join(process.cwd(), 'uploads-private', 'knowledge', tenantId);
+      const privatePath = join(privateFolder, `legacy-kb-1-${legacyFilename}`);
+      cleanupPaths.push(publicPath, privateFolder);
+      fs.mkdirSync(join(process.cwd(), 'uploads'), { recursive: true });
+      fs.writeFileSync(publicPath, Buffer.from('private legacy document'));
+      mockPrismaService.knowledgeBase.findMany.mockResolvedValueOnce([
+        {
+          id: 'legacy-kb-1',
+          tenantId,
+          metadata: {
+            type: 'file',
+            filename: legacyFilename,
+            url: `/uploads/${legacyFilename}`,
+          },
+        },
+      ]);
+      mockPrismaService.knowledgeBase.update.mockResolvedValueOnce({});
+
+      await service.onModuleInit();
+
+      expect(fs.existsSync(publicPath)).toBe(false);
+      expect(fs.existsSync(privatePath)).toBe(true);
+      expect(mockPrismaService.knowledgeBase.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: 'legacy-kb-1' },
+          data: {
+            metadata: expect.objectContaining({
+              fileKey: expect.stringContaining(`legacy-kb-1-${legacyFilename}`),
+              url: `/api/v1/knowledge/legacy-kb-1/file?tenantId=${tenantId}`,
+            }),
+          },
+        }),
+      );
+    });
+
+    it('rejects traversal keys and does not resolve a file outside private knowledge storage', async () => {
+      mockPrismaService.knowledgeBase.findFirst.mockResolvedValueOnce({
+        metadata: { fileKey: '../../secret.txt' },
+      });
+      await expect(
+        service.getPrivateFilePath('kb-1', 'tenant-1'),
+      ).rejects.toThrow(NotFoundException);
+    });
+  });
+
   describe('AI Knowledge Segmentation (Split)', () => {
     it('berhasil membedah dokumen panjang menjadi topik-topik mandiri via AI (split-preview)', async () => {
       mockPrismaService.knowledgeBase.findFirst.mockResolvedValueOnce({
@@ -304,10 +405,25 @@ describe('KnowledgeService', () => {
     });
 
     it('berhasil menerapkan pemecahan: menyimpan topik baru dan menghapus dokumen asal', async () => {
+      const tenantId = 'tenant-123';
+      const fileKey = `${tenantId}/split-source-${randomUUID()}.pdf`;
+      const sourceFilePath = join(
+        process.cwd(),
+        'uploads-private',
+        'knowledge',
+        fileKey,
+      );
+      fs.mkdirSync(join(process.cwd(), 'uploads-private', 'knowledge', tenantId), {
+        recursive: true,
+      });
+      fs.writeFileSync(sourceFilePath, Buffer.from('private source document'));
+      cleanupPaths.push(sourceFilePath);
+
       mockPrismaService.knowledgeBase.findFirst.mockResolvedValueOnce({
         id: 'kb-big-doc',
         title: 'Buku Panduan Zafi Properti',
-        tenantId: 'tenant-123',
+        tenantId,
+        metadata: { fileKey },
       });
 
       mockPrismaService.knowledgeBase.create
@@ -330,7 +446,7 @@ describe('KnowledgeService', () => {
 
       const res = await service.applySplitKnowledge(
         'kb-big-doc',
-        'tenant-123',
+        tenantId,
         [
           { title: 'Topik 1', content: 'Konten Bagian 1' },
           { title: 'Topik 2', content: 'Konten Bagian 2' },
@@ -341,6 +457,7 @@ describe('KnowledgeService', () => {
       expect(res.success).toBe(true);
       expect(res.count).toBe(2);
       expect(res.deletedOriginal).toBe(true);
+      expect(fs.existsSync(sourceFilePath)).toBe(false);
       expect(mockPrismaService.$transaction).toHaveBeenCalledWith(
         expect.any(Function),
         { isolationLevel: 'Serializable' },

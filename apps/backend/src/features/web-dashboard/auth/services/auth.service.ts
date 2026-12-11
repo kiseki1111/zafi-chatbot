@@ -4,11 +4,14 @@ import {
   UnauthorizedException,
   BadRequestException,
   ForbiddenException,
+  Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../../../core/prisma/prisma.service';
 import { AuthSource, Tenant, User } from '@prisma/client';
+import { ConsoleEntitlementService } from '../../../../core/omnichannel/console-entitlement.service';
 import { isTrialExpired } from '../../tenant/tenant.service';
 import { defaultEnabledMenus } from '../../tenant/tenant-menus';
 import { LoginDto } from '../dto/login.dto';
@@ -37,6 +40,7 @@ export class AuthService {
     private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
+    @Optional() private readonly consoleEntitlement?: ConsoleEntitlementService,
   ) {}
 
   //Fungsi Login Utama: LOCAL_BYPASS otoritatif lokal; lainnya diverifikasi Console sebagai source of truth
@@ -624,7 +628,7 @@ export class AuthService {
   /** Verifikasi tanda tangan + masa berlaku JWT refresh token sebelum lookup DB. */
   async verifyRefreshToken(
     refreshTokenPlain: string,
-  ): Promise<{ sub: string; hasSubscription?: boolean }> {
+  ): Promise<{ sub: string }> {
     try {
       const payload = await this.jwtService.verifyAsync<any>(
         refreshTokenPlain,
@@ -637,10 +641,6 @@ export class AuthService {
       }
       return {
         sub: String(payload.sub),
-        hasSubscription:
-          typeof payload.hasSubscription === 'boolean'
-            ? payload.hasSubscription
-            : undefined,
       };
     } catch {
       throw new UnauthorizedException('Refresh token tidak valid.');
@@ -651,7 +651,6 @@ export class AuthService {
   async refreshTokens(
     userId: string,
     refreshTokenPlain: string,
-    hasSubscriptionOverride?: boolean,
   ) {
     // SECURITY: multi-login/multi-device berarti satu user bisa punya beberapa baris refresh token
     // sekaligus (satu per sesi). findFirst(orderBy createdAt desc) dulu cuma mengambil baris TERBARU,
@@ -677,22 +676,44 @@ export class AuthService {
       throw new UnauthorizedException('Sesi tidak valid.');
     }
 
-    //Jika valid, hapus token lama (Rotasi Tunggal, hanya sesi ini)
-    await this.prisma.refreshToken.delete({
-      where: { id: refreshTokenRecord.id },
-    });
-
     //Ambil data user
     const user = await this.prisma.user.findUnique({
       where: { id: userId, deletedAt: null },
+      include: { tenant: true },
     });
 
     if (!user || user.isActive === false) {
       throw new UnauthorizedException('Pengguna tidak ditemukan.');
     }
 
+    if (user.role !== 'superadmin' && user.tenant && isTrialExpired(user.tenant.metadata)) {
+      throw new ForbiddenException(
+        'Masa trial 14 hari akun Anda telah berakhir. Silakan hubungi tim kami untuk memperpanjang atau upgrade ke paket berbayar.',
+      );
+    }
+
     const userRolesArray = [user.role];
-    const hasSubscription = hasSubscriptionOverride !== false;
+    let hasSubscription = true;
+    if (this.resolveAuthSource(user) === AuthSource.CONSOLE) {
+      const customerId = user.tenant?.consoleCustomerId;
+      if (!customerId) {
+        hasSubscription = false;
+      } else {
+        const entitlement = await this.consoleEntitlement?.chatbotEntitlement(customerId);
+        if (!entitlement) {
+          throw new ServiceUnavailableException(
+            'Status langganan belum dapat diverifikasi. Coba lagi beberapa saat.',
+          );
+        }
+        hasSubscription = entitlement.allowed;
+      }
+    }
+
+    // Hapus token lama hanya setelah validasi user dan entitlement berhasil.
+    await this.prisma.refreshToken.delete({
+      where: { id: refreshTokenRecord.id },
+    });
+
     const jwtPayload = {
       sub: user.id,
       email: user.email,
@@ -709,7 +730,7 @@ export class AuthService {
     });
 
     const newRefreshTokenPlain = await this.jwtService.signAsync(
-      { jti: crypto.randomUUID(), sub: user.id, hasSubscription },
+      { jti: crypto.randomUUID(), sub: user.id },
       {
         secret: this.configService.get<string>('JWT_REFRESH_SECRET'),
         expiresIn: (this.configService.get<string>('JWT_REFRESH_EXPIRES') ||

@@ -224,7 +224,10 @@ describe('Skenario SSO Komprehensif (HTTP / Controller E2E)', () => {
       .send({ refreshTokenPlain: refreshPlain });
     expect(first.status).toBe(200);
     expect(first.body.accessToken).toBeDefined();
-    expect(first.body.refreshToken).toBeDefined();
+    expect(first.body.refreshToken).toBeUndefined();
+    expect(first.headers['set-cookie']).toEqual(
+      expect.arrayContaining([expect.stringContaining('refresh_token=')]),
+    );
 
     const replay = await request(app.getHttpServer())
       .post('/api/v1/auth/refresh')

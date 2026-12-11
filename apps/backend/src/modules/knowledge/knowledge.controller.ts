@@ -9,6 +9,7 @@ import {
   UseInterceptors,
   UploadedFile,
   Req,
+  Res,
   BadRequestException,
   ForbiddenException,
   UseGuards,
@@ -20,6 +21,7 @@ import { extname, join } from 'path';
 import * as fs from 'fs';
 import { DataAgentService } from '../../features/knowledge-ingest/data-agent.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { Throttle } from '@nestjs/throttler';
 
 @UseGuards(JwtAuthGuard)
 @Controller('api/v1/knowledge')
@@ -34,7 +36,11 @@ export class KnowledgeController {
       req.user?.roles?.some((r: string) => r?.toLowerCase() === 'superadmin') ||
       req.user?.role?.toLowerCase() === 'superadmin';
     if (isSuperadmin) {
-      return (req.query?.tenantId || req.body?.tenantId || req.user?.tenantId) as string;
+      const tenantId = req.query?.tenantId || req.body?.tenantId || req.user?.tenantId;
+      if (!tenantId) {
+        throw new ForbiddenException('Tenant context is required for knowledge access');
+      }
+      return tenantId as string;
     }
     if (!req.user?.tenantId) {
       throw new ForbiddenException(
@@ -50,6 +56,19 @@ export class KnowledgeController {
     return this.knowledgeService.findAll(tenantId);
   }
 
+  @Get(':id/file')
+  async downloadPrivateFile(
+    @Param('id') id: string,
+    @Req() req: any,
+    @Res() res: any,
+  ) {
+    const tenantId = this.resolveTenantId(req);
+    if (!tenantId) throw new ForbiddenException('Tenant context is required');
+    const filePath = await this.knowledgeService.getPrivateFilePath(id, tenantId);
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.sendFile(filePath);
+  }
+
   @Post('text')
   async createText(
     @Req() req: any,
@@ -62,6 +81,7 @@ export class KnowledgeController {
   }
 
   @Post('file')
+  @Throttle({ default: { ttl: 60000, limit: 5 } })
   @UseInterceptors(
     FileInterceptor('file', {
       limits: {
@@ -98,6 +118,7 @@ export class KnowledgeController {
   }
 
   @Post('media')
+  @Throttle({ default: { ttl: 60000, limit: 3 } })
   @UseInterceptors(
     FileInterceptor('file', {
       storage: diskStorage({
