@@ -37,6 +37,11 @@ jobs:
           node-version: 22
       - name: Install dependencies
         run: npm install --include=dev --legacy-peer-deps
+      # The checked-in lockfile contains Windows-only sharp binaries.
+      - name: Install Linux sharp runtimes for verification
+        run: |
+          npm install --prefix apps/backend --no-save --package-lock=false --include=optional --os=linux --cpu=x64 sharp@0.35.3
+          npm install --prefix apps/web --no-save --package-lock=false --include=optional --os=linux --cpu=x64 sharp@0.34.5
       - name: Generate Prisma client
         run: npm run prisma:generate -w rbac-service
       - name: Backend unit tests
