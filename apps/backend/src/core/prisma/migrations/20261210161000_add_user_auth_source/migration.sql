@@ -13,10 +13,3 @@ UPDATE "users"
 SET "auth_source" = 'CONSOLE'
 WHERE COALESCE("password", '') = ''
   AND "auth_source" = 'LEGACY_LOCAL';
-
-UPDATE "users"
-SET "auth_source" = 'LOCAL_BYPASS'
-WHERE LOWER("email") = 'superadmin@umkm.id'
-  AND "role" = 'superadmin'
-  AND COALESCE("password", '') <> ''
-  AND "auth_source" = 'LEGACY_LOCAL';

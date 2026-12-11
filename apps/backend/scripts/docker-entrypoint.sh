@@ -62,7 +62,8 @@ for MIGRATION_NAME in \
   20261210161000_add_user_auth_source \
   20261211103000_add_inbound_processing_state \
   20261211110000_add_followup_claims \
-  20261211113000_add_monthly_upload_usage
+  20261211113000_add_monthly_upload_usage \
+  20261211120000_backfill_local_bypass_auth_source
 do
   MIGRATION_FILE="$SCHEMA_DIR/migrations/$MIGRATION_NAME/migration.sql"
   if [ ! -f "$MIGRATION_FILE" ]; then
