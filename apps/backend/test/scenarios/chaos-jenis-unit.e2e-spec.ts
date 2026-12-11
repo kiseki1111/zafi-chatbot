@@ -36,6 +36,9 @@ describe('Chaos & E2E Suite: Jenis Unit (propertyType: BANGUNAN vs TANAH)', () =
         }),
     );
     app = context.app;
+    // Supertest lazily binds an unbound server per request; bind once before
+    // the concurrency bursts so all requests share the same listening socket.
+    await app.listen(0);
     agentSharedService =
       context.module.get<AgentSharedService>(AgentSharedService);
     searchService = context.module.get<SearchService>(SearchService);
