@@ -73,22 +73,31 @@ export function BottomNav() {
   if (!user) return null;
 
   const isSuperadmin = user.role === "superadmin";
+  const safeRole = (user.role || "operator").toLowerCase() as any;
+  const allRoleMenus = menuForRole(safeRole, enabledMenus, user) || [];
+  const allowedKeys = new Set(allRoleMenus.map((item) => item.key));
 
-  const primaryItems: NavItem[] = isSuperadmin
+  const primaryCandidates: NavItem[] = isSuperadmin
     ? [
         { key: "platform_overview", label: "Ringkasan", icon: LayoutDashboard },
         { key: "clients", label: "Klien", icon: Building2 },
         { key: "waha_monitor", label: "Sesi WA", icon: Smartphone },
         { key: "quota_monitor", label: "Kuota", icon: BarChart },
       ]
-    : [
+    : ["manager", "administrator"].includes(safeRole)
+    ? [
         { key: "overview", label: "Dashboard", icon: LayoutDashboard },
         { key: "chatbot", label: "Bot WA", icon: MessageCircle },
         { key: "assistant_chat", label: "Asisten", icon: MessageSquareText },
         { key: "integrations", label: "Integrasi", icon: Blocks },
+      ]
+    : [
+        { key: "overview", label: "Dashboard", icon: LayoutDashboard },
+        { key: "chatbot", label: "Bot WA", icon: MessageCircle },
+        { key: "crm", label: "Pelanggan", icon: Users },
+        { key: "followup", label: "Follow-Up", icon: BellRing },
       ];
-
-  const safeRole = (user.role || "operator").toLowerCase() as any;
+  const primaryItems = primaryCandidates.filter((item) => allowedKeys.has(item.key));
   const themeColors = ROLE_THEME[safeRole] || {
     bg: "bg-muted",
     color: "text-foreground",
@@ -96,7 +105,6 @@ export function BottomNav() {
   };
 
   // Additional menus for the sheet
-  const allRoleMenus = menuForRole(safeRole, enabledMenus, user) || [];
   const primaryKeys = primaryItems.map((i) => i.key);
   const extraMenus = allRoleMenus.filter((m) => !primaryKeys.includes(m.key));
 
@@ -137,6 +145,7 @@ export function BottomNav() {
             <button
               key={item.key}
               type="button"
+              aria-current={isActive ? "page" : undefined}
               onClick={() => setView(item.key)}
               className={cn(
                 "relative flex-1 min-h-[48px] flex flex-col items-center justify-center py-1 transition-all select-none active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 rounded-xl",
@@ -248,6 +257,7 @@ export function BottomNav() {
                         <button
                           key={m.key}
                           type="button"
+                          aria-current={isSelected ? "page" : undefined}
                           onClick={() => {
                             setView(m.key);
                             setSheetOpen(false);
@@ -281,6 +291,7 @@ export function BottomNav() {
                 <div className="space-y-1">
                   <button
                     type="button"
+                    aria-current={view === "settings" ? "page" : undefined}
                     onClick={() => {
                       setView("settings");
                       setSheetOpen(false);

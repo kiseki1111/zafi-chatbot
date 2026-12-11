@@ -83,9 +83,14 @@ export function menuForRole(
     (m) => !optionalModuleKeys.includes(m.key),
   );
 
+  const managerOnly: ViewKey[] = ["assistant_chat", "wa_whitelist", "integrations"];
+  const isManagerOrAdmin = role === "manager" || role === "administrator";
+
   // Jika enabledMenus belum di-load (undefined) atau kosong, tampilkan menu dasar (tanpa modul opsional)
   if (!Array.isArray(enabledMenus) || enabledMenus.length === 0) {
-    return defaultTenantMenus;
+    return isManagerOrAdmin
+      ? defaultTenantMenus
+      : defaultTenantMenus.filter((m) => !managerOnly.includes(m.key));
   }
 
   // Jika sudah di-load dari server (array terisi):
@@ -93,8 +98,6 @@ export function menuForRole(
   // ponytail: backend (waha.controller.ts ensureInstanceBelongsToUserTenant, tenant.controller.ts)
   // sudah menolak operator/marketing mengelola sesi Asisten HRD -- jangan tampilkan menunya ke
   // mereka juga (apa pun isi enabledMenus tenant), supaya tidak ada menu yang berakhir 403 saat diklik.
-  const managerOnly: ViewKey[] = ["assistant_chat", "wa_whitelist", "integrations"];
-  const isManagerOrAdmin = role === "manager" || role === "administrator";
   const alwaysIncluded: ViewKey[] = [
     "overview",
     "chatbot",

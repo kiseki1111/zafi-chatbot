@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useAuthStore } from "@/lib/auth-store";
 import { useBackgroundTasksStore } from "@/lib/background-tasks-store";
 import { toast } from "sonner";
@@ -8,7 +8,7 @@ import {
   Loader2, Plus, Trash2, Pencil, FileText, AlignLeft,
   BookOpen, Upload, X, Check, Brain, AlertTriangle, ImageIcon,
   Video, Paperclip, ExternalLink, Copy, Eye, Download, Search, Sparkles,
-  Building2, CheckCircle2, Split, Info, Layers, Lock, HelpCircle
+  Building2, CheckCircle2, Split, Info, Layers, Lock, HelpCircle, RefreshCw
 } from "lucide-react";
 import { useMenuGuide } from "@/lib/use-menu-guide";
 import { MenuGuideBanner } from "@/components/dashboard/menu-guide-banner";
@@ -64,6 +64,8 @@ type ModalMode = "create-text" | "create-file" | "create-media" | "edit" | null;
 export function KnowledgePage() {
   const { user } = useAuthStore();
   const tenantId = user?.tenantId;
+  const userId = user?.id;
+  const userEmail = user?.email;
   const [tenantPlan, setTenantPlan] = useState<string | null>(null);
 
   useEffect(() => {
@@ -95,6 +97,8 @@ export function KnowledgePage() {
 
   const [items, setItems] = useState<KnowledgeItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+  const [usingDemoSamples, setUsingDemoSamples] = useState(false);
   const [modalMode, setModalMode] = useState<ModalMode>(null);
   const [submitting, setSubmitting] = useState(false);
   const [editingItem, setEditingItem] = useState<KnowledgeItem | null>(null);
@@ -146,38 +150,66 @@ export function KnowledgePage() {
   const [mediaDesc, setMediaDesc] = useState("");
   const [mediaFile, setMediaFile] = useState<File | null>(null);
 
-  const fetchKnowledge = async () => {
+  const requestKnowledge = useCallback(async () => {
     const isDemo =
-      user?.id?.startsWith("u-") ||
-      user?.email?.includes("demo") ||
+      userId?.startsWith("u-") ||
+      userEmail?.includes("demo") ||
       (process.env.NODE_ENV !== "production" && !tenantId);
 
+    if (!tenantId && isDemo) {
+      return { items: MOCK_KNOWLEDGE_ITEMS, usingDemoSamples: true };
+    }
+
+    const tenantQuery = tenantId ? `?tenantId=${encodeURIComponent(tenantId)}` : "";
+    const res = await fetch(`${API_BASE}/knowledge${tenantQuery}`);
+    if (!res.ok) throw new Error("Knowledge request failed");
+    const json = await res.json();
+    const data = json.data?.data || json.data || json;
+    if (!Array.isArray(data)) throw new Error("Unexpected Knowledge response");
+    const usingDemoSamples = data.length === 0 && isDemo;
+    return {
+      items: usingDemoSamples ? MOCK_KNOWLEDGE_ITEMS : data as KnowledgeItem[],
+      usingDemoSamples,
+    };
+  }, [tenantId, userEmail, userId]);
+
+  const fetchKnowledge = useCallback(async () => {
+    setLoading(true);
+    setLoadError(false);
+    setUsingDemoSamples(false);
     try {
-      setLoading(true);
-      const res = await fetch(`${API_BASE}/knowledge?tenantId=${tenantId}`);
-      if (!res.ok) throw new Error();
-      const json = await res.json();
-      const data = json.data?.data || json.data || json;
-      if (Array.isArray(data)) {
-        if (data.length > 0) {
-          setItems(data);
-        } else {
-          setItems(isDemo ? MOCK_KNOWLEDGE_ITEMS : []);
-        }
-      } else {
-        setItems(isDemo ? MOCK_KNOWLEDGE_ITEMS : []);
-      }
+      const result = await requestKnowledge();
+      setItems(result.items);
+      setUsingDemoSamples(result.usingDemoSamples);
     } catch {
-      setItems(isDemo ? MOCK_KNOWLEDGE_ITEMS : []);
+      setItems([]);
+      setUsingDemoSamples(false);
+      setLoadError(true);
     } finally {
       setLoading(false);
     }
-  };
+  }, [requestKnowledge]);
 
   useEffect(() => {
-    if (tenantId) fetchKnowledge();
+    let mounted = true;
+    void requestKnowledge()
+      .then((result) => {
+        if (!mounted) return;
+        setItems(result.items);
+        setUsingDemoSamples(result.usingDemoSamples);
+        setLoadError(false);
+      })
+      .catch(() => {
+        if (!mounted) return;
+        setItems([]);
+        setUsingDemoSamples(false);
+        setLoadError(true);
+      })
+      .finally(() => {
+        if (mounted) setLoading(false);
+      });
     const handleUpdate = () => {
-      fetchKnowledge();
+      void fetchKnowledge();
     };
     const handleOpenVerify = (e: any) => {
       const detail = e.detail;
@@ -246,10 +278,11 @@ export function KnowledgePage() {
     window.addEventListener("knowledge-updated", handleUpdate);
     window.addEventListener("open-knowledge-split-verify", handleOpenVerify);
     return () => {
+      mounted = false;
       window.removeEventListener("knowledge-updated", handleUpdate);
       window.removeEventListener("open-knowledge-split-verify", handleOpenVerify);
     };
-  }, [tenantId]);
+  }, [tenantId, requestKnowledge, fetchKnowledge]);
 
   const handleStartSplit = async (item: KnowledgeItem) => {
     setSplittingItem(item);
@@ -670,6 +703,7 @@ export function KnowledgePage() {
             <h1 className="text-sm sm:text-base font-bold tracking-tight text-foreground">
               Knowledge Base
             </h1>
+            {usingDemoSamples && <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-medium text-sky-800 dark:bg-sky-950/50 dark:text-sky-200">Contoh demo</span>}
             <button
               type="button"
               onClick={reset}
@@ -733,7 +767,7 @@ export function KnowledgePage() {
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-border/50">
           <div className="flex items-center gap-2.5 text-xs text-muted-foreground flex-wrap">
             <span className="font-semibold text-foreground text-sm">
-              {items.filter((item) => {
+              {loadError ? "—" : items.filter((item) => {
                 if (!searchQuery.trim()) return true;
                 const q = searchQuery.toLowerCase();
                 return (
@@ -745,11 +779,11 @@ export function KnowledgePage() {
             </span>{" "}
             Total
             <span>·</span>
-            <span>{items.filter(i => i.metadata?.type === 'media').length} File Media</span>
+            <span>{loadError ? "—" : items.filter(i => i.metadata?.type === 'media').length} File Media</span>
             <span>·</span>
-            <span>{items.filter(i => i.metadata?.type === 'file').length} Dokumen OCR</span>
+            <span>{loadError ? "—" : items.filter(i => i.metadata?.type === 'file').length} Dokumen OCR</span>
             <span>·</span>
-            <span>{items.filter(i => !i.metadata?.type || i.metadata?.type === 'text').length} Teks</span>
+            <span>{loadError ? "—" : items.filter(i => !i.metadata?.type || i.metadata?.type === 'text').length} Teks</span>
           </div>
 
           <div className="relative w-full sm:w-64">
@@ -807,6 +841,17 @@ export function KnowledgePage() {
               </div>
             </div>
           ))}
+        </div>
+      ) : loadError ? (
+        <div role="alert" className="flex flex-col items-center justify-center rounded-2xl border border-amber-300 bg-amber-50/70 dark:border-amber-900/60 dark:bg-amber-950/20 py-20 px-4 gap-4 text-center">
+          <AlertTriangle className="h-9 w-9 text-amber-600" />
+          <div>
+            <p className="text-base font-semibold text-foreground">Knowledge Base gagal dimuat</p>
+            <p className="text-sm text-muted-foreground mt-1">Data belum dapat diverifikasi. Coba lagi sebelum menyimpulkan bahwa daftar ini kosong.</p>
+          </div>
+          <Button variant="outline" onClick={() => void fetchKnowledge()}>
+            <RefreshCw className="h-4 w-4 mr-2" /> Coba lagi
+          </Button>
         </div>
       ) : items.length === 0 ? (
         <div className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-emerald-200 bg-emerald-50/50 dark:bg-emerald-900/10 dark:border-emerald-800 py-24 gap-4">

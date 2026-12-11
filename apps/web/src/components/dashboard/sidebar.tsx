@@ -99,6 +99,7 @@ export function Sidebar() {
                   </div>
                 )}
                 <button
+                  aria-current={active ? "page" : undefined}
                   onClick={() => {
                     go(item.key);
                     setSidebarOpen(false);

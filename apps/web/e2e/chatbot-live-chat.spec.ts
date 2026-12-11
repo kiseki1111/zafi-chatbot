@@ -148,6 +148,22 @@ test.describe('E2E Chatbot & Live Chat Operator (Human Takeover)', () => {
     await expect(page.locator('text=Halo Bapak Budi! Tipe 45/90 ready.').first()).toBeVisible();
   });
 
+  test('Membaca sesi WhatsApp dari envelope API bertingkat', async ({ page }) => {
+    await page.route(/\/api\/v1\/waha\/instances(?:\?.*)?$/, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          data: { data: [{ name: 'cs-envelope', instanceName: 'cs-envelope', status: 'WORKING' }] },
+        }),
+      }),
+    );
+    await page.reload();
+
+    await expect(page.getByText('cs-envelope', { exact: true })).toBeVisible();
+    await expect(page.getByText('Online', { exact: true })).toBeVisible();
+  });
+
   test('2. Operator dapat melakukan Human Takeover (berpindah antara Bot AI dan Mode Manual)', async ({ page }) => {
     await page.route('**/api/v1/chats/chat-1/takeover', async (route) => {
       await route.fulfill({
@@ -187,7 +203,7 @@ test.describe('E2E Chatbot & Live Chat Operator (Human Takeover)', () => {
     await expect(page.getByRole('button', { name: 'Mode Manual', exact: true })).toBeVisible();
 
     // Cari input pesan
-    const msgInput = page.locator('input[placeholder*="Ketik pesan"]');
+    const msgInput = page.locator('textarea[aria-label="Pesan untuk pelanggan"]');
     await expect(msgInput).toBeVisible();
 
     // Ketik pesan balasan operator
@@ -224,5 +240,60 @@ test.describe('E2E Chatbot & Live Chat Operator (Human Takeover)', () => {
     await expect(panel.getByText('Budi Santoso', { exact: true })).toBeVisible();
     await expect(panel.getByText('+6281299887711', { exact: true })).toBeVisible();
     await expect(panel.getByText('Tahap Pipeline')).toBeVisible();
+  });
+
+  test('Kontrol utama tetap mudah disentuh pada viewport ponsel sempit', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 568 });
+
+    const closeGuide = page.getByRole('button', { name: 'Tutup panduan' });
+    const closeBox = await closeGuide.boundingBox();
+    expect(closeBox?.width).toBeGreaterThanOrEqual(44);
+    expect(closeBox?.height).toBeGreaterThanOrEqual(44);
+
+    await page.getByRole('button', { name: 'Kembali ke daftar percakapan' }).click();
+    const search = page.getByPlaceholder(/Cari nama atau nomor/);
+    const searchBox = await search.boundingBox();
+    expect(searchBox?.height).toBeGreaterThanOrEqual(44);
+
+    const filter = page.getByRole('button', { name: 'Belum Dibaca' });
+    const filterBox = await filter.boundingBox();
+    expect(filterBox?.height).toBeGreaterThanOrEqual(44);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+    await page.getByRole('button', { name: /Lead Budi Santoso/ }).click();
+    const infoBox = await page.getByRole('button', { name: 'Info kontak' }).boundingBox();
+    expect(infoBox?.width).toBeGreaterThanOrEqual(44);
+    expect(infoBox?.height).toBeGreaterThanOrEqual(44);
+
+    const composer = page.getByRole('textbox', { name: 'Pesan untuk pelanggan' });
+    const composerBox = await composer.boundingBox();
+    expect(composerBox?.height).toBeGreaterThanOrEqual(44);
+    expect(await composer.evaluate((el) => getComputedStyle(el).fontSize)).toBe('16px');
+  });
+
+  test('Header profil dapat dibuka dengan keyboard dan composer mendukung pesan multi-baris', async ({ page }) => {
+    const profileButton = page.getByRole('button', { name: 'Buka profil WhatsApp Budi Santoso' });
+    await profileButton.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.getByRole('dialog', { name: 'Detail Profil WhatsApp' })).toBeVisible();
+    await page.keyboard.press('Escape');
+
+    await page.route('**/api/v1/chats/chat-1/takeover', (route) => route.fulfill({ json: { mode: 'human' } }));
+    await page.route('**/api/v1/chats/chat-1/send', (route) => route.fulfill({ json: { status: 'SENT' } }));
+    await page.getByRole('button', { name: 'Bot AI', exact: true }).click();
+    const composer = page.getByRole('textbox', { name: 'Pesan untuk pelanggan' });
+    await composer.fill('Baris pertama');
+    await composer.press('Shift+Enter');
+    await composer.type('Baris kedua');
+    await expect(composer).toHaveValue('Baris pertama\nBaris kedua');
+    const multilineBox = await composer.boundingBox();
+    expect(multilineBox?.height).toBeGreaterThanOrEqual(56);
+
+    const [response] = await Promise.all([
+      page.waitForResponse('**/api/v1/chats/chat-1/send'),
+      page.getByRole('button', { name: 'Kirim pesan' }).click(),
+    ]);
+    expect(response.ok()).toBe(true);
+    expect(response.request().postDataJSON()).toEqual({ text: 'Baris pertama\nBaris kedua' });
   });
 });

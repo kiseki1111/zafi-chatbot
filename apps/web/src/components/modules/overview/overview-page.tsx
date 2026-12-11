@@ -1,18 +1,19 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAuthStore } from "@/lib/auth-store";
 import { useAppStore } from "@/lib/app-store";
-import { MOCK_TENANT, MOCK_METRICS, MOCK_SESSIONS } from "@/lib/mock-data";
+import { extractWahaSessions, normalizeWahaStatus } from "@/lib/waha-session";
+import { MOCK_TENANT } from "@/lib/mock-data";
 import { cn } from "@/lib/utils";
 import {
   Bot, Brain, MessageCircle, Phone, Smartphone,
   Settings, ArrowRight, CheckCircle2, XCircle,
-  Loader2, RefreshCw, BookOpen, Zap, Activity, Sparkles, Users,
+  Loader2, RefreshCw, BookOpen, Zap, Activity, Sparkles, Users, HelpCircle,
 } from "lucide-react";
 import { GettingStartedChecklist, SetupChecklistData } from "@/components/dashboard/getting-started-checklist";
 
@@ -43,10 +44,13 @@ export function OverviewPage() {
 
   const [tenant, setTenant] = useState<TenantData | null>(null);
   const [metrics, setMetrics] = useState<Metrics | null>(null);
-  const [sessions, setSessions] = useState<WaSession[]>([]);
-  const [knowledgeCount, setKnowledgeCount] = useState(0);
+  const [sessions, setSessions] = useState<WaSession[] | null>(null);
+  const [knowledgeCount, setKnowledgeCount] = useState<number | null>(null);
   const [setupChecklist, setSetupChecklist] = useState<SetupChecklistData | undefined>(undefined);
   const [loading, setLoading] = useState(true);
+  const [loadErrors, setLoadErrors] = useState<string[]>([]);
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
 
   useEffect(() => {
     loadAll();
@@ -56,68 +60,66 @@ export function OverviewPage() {
     setLoading(true);
     let loadedTenant: TenantData | null = null;
     let loadedMetrics: Metrics | null = null;
-    let loadedSessions: WaSession[] = [];
-    let loadedKbCount = 0;
+    let loadedSessions: WaSession[] | null = null;
+    let loadedKbCount: number | null = null;
     let loadedChecklist: SetupChecklistData | undefined = undefined;
+    const errors: string[] = [];
 
     try {
       // 1. Tenant dashboard
       const fetchId = user?.tenantId || (user?.id?.startsWith("u-") ? "demo" : user?.id) || "demo";
       const dashRes = await fetch(`/api/v1/tenant/${fetchId}/dashboard`);
-      if (dashRes.ok) {
-        const raw = await dashRes.json();
-        const dash = raw?.data || raw;
-        if (dash?.tenant) loadedTenant = dash.tenant;
-        if (dash?.metrics) loadedMetrics = dash.metrics;
-        if (dash?.setupChecklist) loadedChecklist = dash.setupChecklist;
+      if (!dashRes.ok) throw new Error("Dashboard unavailable");
+      const raw = await dashRes.json();
+      const dash = raw?.data || raw;
+      if (dash?.tenant) loadedTenant = dash.tenant;
+      if (dash?.metrics && typeof dash.metrics.totalChats === "number") {
+        loadedMetrics = dash.metrics;
+      } else {
+        errors.push("metrik dashboard");
       }
-    } catch {}
+      if (dash?.setupChecklist) loadedChecklist = dash.setupChecklist;
+    } catch { errors.push("data dashboard"); }
 
     try {
       // 2. WhatsApp sessions (terisolasi per tenant)
       const waQuery = user?.tenantId && user.role !== 'superadmin' ? `?tenantId=${user.tenantId}` : '';
       const waRes = await fetch(`/api/v1/waha/instances${waQuery}`);
-      if (waRes.ok) {
-        const waData = await waRes.json();
-        const rawList = Array.isArray(waData) ? waData : (waData?.data ?? []);
-        const role = (user?.role || "").toLowerCase();
-        const canSeeAssistant = role === "superadmin" || role === "manager" || role === "administrator";
-        const list = canSeeAssistant
-          ? rawList
-          : rawList.filter((s: any) => !String(s?.instanceName || s?.name || "").startsWith("asisten-"));
-        if (list.length > 0) {
-          loadedSessions = list.map((s: any) => ({
-            id: s.name || s.instanceName,
-            name: s.name || s.instanceName,
-            status: s.status?.toLowerCase() ?? "stopped",
-          }));
-        }
-      }
-    } catch {}
+      if (!waRes.ok) throw new Error("WhatsApp sessions unavailable");
+      const waData = await waRes.json();
+      const rawList = extractWahaSessions(waData);
+      if (!rawList) throw new Error("Unexpected WhatsApp sessions response");
+      const role = (user?.role || "").toLowerCase();
+      const canSeeAssistant = role === "superadmin" || role === "manager" || role === "administrator";
+      const list = rawList.filter((session) => {
+        const instanceName = String(session.instanceName || session.name || "").trim().toLowerCase();
+        return instanceName && (canSeeAssistant || !instanceName.startsWith("asisten-"));
+      });
+      loadedSessions = list.map((s: any) => ({
+        id: String(s.instanceName || s.name),
+        name: String(s.name || s.instanceName),
+        status: normalizeWahaStatus(s.status),
+      }));
+    } catch { errors.push("status WhatsApp"); }
 
     try {
       // 3. Knowledge count (tenantId from auth)
       if (user?.tenantId) {
         const kbRes = await fetch(`/api/v1/knowledge?tenantId=${user.tenantId}`);
-        if (kbRes.ok) {
-          const kb = await kbRes.json();
-          const data = kb?.data?.data ?? kb?.data ?? kb;
-          loadedKbCount = Array.isArray(data) ? data.length : 0;
-        }
+        if (!kbRes.ok) throw new Error("Knowledge count unavailable");
+        const kb = await kbRes.json();
+        const data = kb?.data?.data ?? kb?.data ?? kb;
+        if (!Array.isArray(data)) throw new Error("Unexpected knowledge response");
+        loadedKbCount = data.length;
+      } else {
+        errors.push("Knowledge Base");
       }
-    } catch {}
+    } catch { errors.push("Knowledge Base"); }
 
     const isDemo =
       user?.id?.startsWith("u-") ||
       user?.email?.includes("demo") ||
       (process.env.NODE_ENV !== "production" && !user?.tenantId);
-
-    const defaultEmptyMetrics: Metrics = {
-      knowledgeCount: 0,
-      totalChats: 0,
-      totalContacts: 0,
-      botSuccessRate: 100,
-    };
 
     setTenant(
       loadedTenant ||
@@ -131,15 +133,72 @@ export function OverviewPage() {
               category: "General",
             }),
     );
-    setMetrics(loadedMetrics || (isDemo ? MOCK_METRICS : defaultEmptyMetrics));
-    setSessions(loadedSessions.length > 0 ? loadedSessions : (isDemo ? MOCK_SESSIONS : []));
-    setKnowledgeCount(loadedKbCount || (isDemo ? MOCK_METRICS.knowledgeCount : 0));
+    setMetrics(loadedMetrics);
+    setSessions(loadedSessions);
+    setKnowledgeCount(loadedKbCount);
     setSetupChecklist(loadedChecklist);
+    setLoadErrors(errors);
     setLoading(false);
   }
 
-  const activeSessions = sessions.filter(s => s.status === "working" || s.status === "connected");
-  const totalSessions = sessions.length;
+  useEffect(() => {
+    let mounted = true;
+    let inFlight = false;
+    let lastCheckedAt = 0;
+
+    const refreshSessionStatuses = async () => {
+      const current = sessionsRef.current;
+      if (!mounted || inFlight || document.hidden || !current?.length) return;
+      const now = Date.now();
+      if (now - lastCheckedAt < 10_000) return;
+      lastCheckedAt = now;
+      inFlight = true;
+      try {
+        const updates = await Promise.all(
+          current.map(async (session) => {
+            try {
+              const response = await fetch(
+                `/api/v1/waha/instances/${encodeURIComponent(session.id)}/status?lightweight=1`,
+              );
+              if (!response.ok) return [session.id, "offline"] as const;
+              const raw = await response.json();
+              return [session.id, normalizeWahaStatus((raw?.data ?? raw)?.status)] as const;
+            } catch {
+              return [session.id, "offline"] as const;
+            }
+          }),
+        );
+        if (mounted) {
+          const statusById = new Map(updates);
+          setSessions((previous) =>
+            previous?.map((session) => ({
+              ...session,
+              status: statusById.get(session.id) ?? "offline",
+            })) ?? null,
+          );
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void refreshSessionStatuses();
+    const interval = window.setInterval(refreshSessionStatuses, 30_000);
+    const onVisibilityChange = () => {
+      if (!document.hidden) void refreshSessionStatuses();
+    };
+    window.addEventListener("focus", refreshSessionStatuses);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      mounted = false;
+      window.clearInterval(interval);
+      window.removeEventListener("focus", refreshSessionStatuses);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [user?.id, user?.tenantId, sessions?.length]);
+
+  const activeSessions = (sessions ?? []).filter(s => s.status === "working");
+  const totalSessions = sessions?.length ?? 0;
 
   if (loading) {
     return (
@@ -247,6 +306,17 @@ export function OverviewPage() {
         </div>
       </div>
 
+      {loadErrors.length > 0 && (
+        <div role="alert" className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span>Beberapa data tidak berhasil dimuat: {loadErrors.join(", ")}. Angka terkait ditampilkan sebagai belum tersedia.</span>
+            <Button onClick={loadAll} variant="outline" size="sm" className="shrink-0">
+              <RefreshCw className="h-3.5 w-3.5 mr-1.5" /> Coba lagi
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* Getting Started Checklist */}
       <GettingStartedChecklist
         data={setupChecklist}
@@ -254,7 +324,7 @@ export function OverviewPage() {
       />
 
       {/* Empty State Banner jika belum ada bot WA */}
-      {totalSessions === 0 && (
+      {sessions !== null && totalSessions === 0 && (
         <div className="rounded-xl border border-amber-200 bg-amber-50/90 dark:border-amber-900/50 dark:bg-amber-950/20 p-4 text-amber-900 dark:text-amber-200 shadow-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
             <div className="rounded-lg bg-amber-100 dark:bg-amber-900/50 p-2 shrink-0 text-amber-700 dark:text-amber-300">
@@ -289,13 +359,15 @@ export function OverviewPage() {
               </div>
             </div>
             <CardTitle className="text-3xl sm:text-2xl font-bold tracking-tight mt-1">
-              {activeSessions.length}
-              <span className="text-sm font-normal text-muted-foreground ml-1">/ {totalSessions}</span>
+              {sessions === null ? "—" : activeSessions.length}
+              {sessions !== null && <span className="text-sm font-normal text-muted-foreground ml-1">/ {totalSessions}</span>}
             </CardTitle>
           </CardHeader>
           <CardContent className="pt-0">
             <p className="text-xs text-muted-foreground">
-              {activeSessions.length > 0 ? (
+              {sessions === null ? (
+                <span className="text-muted-foreground">Status sesi tidak tersedia</span>
+              ) : activeSessions.length > 0 ? (
                 <span className="text-emerald-600 font-medium inline-flex items-center gap-1.5">
                   <span className="h-2 w-2 rounded-full bg-emerald-500" /> Online
                 </span>
@@ -317,10 +389,10 @@ export function OverviewPage() {
                 <Brain className="h-5 w-5 sm:h-4 sm:w-4" />
               </div>
             </div>
-            <CardTitle className="text-3xl sm:text-2xl font-bold tracking-tight mt-1">{knowledgeCount}</CardTitle>
+            <CardTitle className="text-3xl sm:text-2xl font-bold tracking-tight mt-1">{knowledgeCount ?? "—"}</CardTitle>
           </CardHeader>
           <CardContent className="pt-0">
-            <p className="text-xs text-muted-foreground">item tersimpan untuk AI</p>
+            <p className="text-xs text-muted-foreground">{knowledgeCount === null ? "Data tidak tersedia" : "item tersimpan untuk AI"}</p>
             <p className="text-[11px] text-muted-foreground/70 mt-0.5">bulan ini</p>
           </CardContent>
         </Card>
@@ -334,7 +406,7 @@ export function OverviewPage() {
               </div>
             </div>
             <CardTitle className="text-3xl sm:text-2xl font-bold tracking-tight mt-1">
-              {metrics?.totalChats != null ? metrics.totalChats : 0}
+              {metrics?.totalChats != null ? metrics.totalChats : "—"}
             </CardTitle>
           </CardHeader>
           <CardContent className="pt-0">
@@ -355,7 +427,7 @@ export function OverviewPage() {
               </div>
             </div>
             <CardTitle className="text-3xl sm:text-2xl font-bold tracking-tight mt-1">
-              {metrics?.totalContacts != null ? metrics.totalContacts : (metrics?.totalChats ?? 0)}
+              {metrics?.totalContacts != null ? metrics.totalContacts : "—"}
             </CardTitle>
           </CardHeader>
           <CardContent className="pt-0">
@@ -386,7 +458,14 @@ export function OverviewPage() {
             </div>
           </CardHeader>
           <CardContent>
-            {sessions.length === 0 ? (
+            {sessions === null ? (
+              <div className="flex flex-col items-center justify-center py-10 gap-3 text-center">
+                <div className="h-12 w-12 rounded-full bg-muted grid place-items-center">
+                  <Smartphone className="h-6 w-6 text-muted-foreground" />
+                </div>
+                <p className="text-sm text-muted-foreground">Status sesi WhatsApp belum dapat diverifikasi.</p>
+              </div>
+            ) : sessions.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-10 gap-3">
                 <div className="h-12 w-12 rounded-full bg-muted grid place-items-center">
                   <Smartphone className="h-6 w-6 text-muted-foreground" />
@@ -404,7 +483,7 @@ export function OverviewPage() {
             ) : (
               <div className="space-y-2">
                 {sessions.map((s) => {
-                  const isOnline = s.status === "working" || s.status === "connected";
+                  const isOnline = s.status === "working";
                   const isStarting = s.status === "starting";
                   return (
                     <div
@@ -568,24 +647,28 @@ export function OverviewPage() {
             </div>
             <div className="flex flex-col sm:flex-row items-start sm:items-center gap-2 sm:gap-4 sm:ml-auto text-sm sm:text-xs text-muted-foreground">
               <span className="flex items-center gap-1.5">
-                {activeSessions.length > 0 ? (
+                {sessions === null ? (
+                  <HelpCircle className="h-3.5 w-3.5 text-muted-foreground" />
+                ) : activeSessions.length > 0 ? (
                   <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
                 ) : (
                   <XCircle className="h-3.5 w-3.5 text-rose-400" />
                 )}
-                WhatsApp {activeSessions.length > 0 ? "terhubung" : "terputus"}
+                WhatsApp {sessions === null ? "status tidak tersedia" : activeSessions.length > 0 ? "terhubung" : "terputus"}
               </span>
               <span className="flex items-center gap-1.5">
-                {knowledgeCount > 0 ? (
+                {knowledgeCount === null ? (
+                  <HelpCircle className="h-3.5 w-3.5 text-muted-foreground" />
+                ) : knowledgeCount > 0 ? (
                   <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
                 ) : (
                   <XCircle className="h-3.5 w-3.5 text-amber-400" />
                 )}
-                Knowledge Base {knowledgeCount > 0 ? `${knowledgeCount} item` : "kosong"}
+                Knowledge Base {knowledgeCount === null ? "status tidak tersedia" : knowledgeCount > 0 ? `${knowledgeCount} item` : "kosong"}
               </span>
               <span className="flex items-center gap-1.5">
-                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
-                AI Engine aktif
+                <Settings className="h-3.5 w-3.5" />
+                AI Engine dikelola di Pengaturan
               </span>
             </div>
           </div>

@@ -102,6 +102,7 @@ export function PasswordInput({
   id,
   autoComplete,
   className = "",
+  required = false,
 }: {
   value: string;
   onChange: (v: string) => void;
@@ -109,6 +110,7 @@ export function PasswordInput({
   id?: string;
   autoComplete?: string;
   className?: string;
+  required?: boolean;
 }) {
   const [show, setShow] = useState(false);
   return (
@@ -116,6 +118,7 @@ export function PasswordInput({
       <input
         id={id}
         type={show ? "text" : "password"}
+        required={required}
         value={value}
         autoComplete={autoComplete}
         onChange={(e) => onChange(e.target.value)}

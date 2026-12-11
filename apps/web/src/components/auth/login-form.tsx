@@ -10,7 +10,7 @@ import { useAuthStore } from "@/lib/auth-store";
 import { AuthShell, PasswordInput } from "./auth-shell";
 
 export function LoginForm() {
-  const { login, loginAsPreset } = useAuthStore();
+  const { login, loginAsPreset, setAuthView } = useAuthStore();
   const { toast } = useToast();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -60,12 +60,7 @@ export function LoginForm() {
             <Label htmlFor="password">Password</Label>
             <button
               type="button"
-              onClick={() =>
-                toast({
-                  title: "Lupa Password",
-                  description: "Silakan hubungi administrator sistem untuk reset password akun Anda.",
-                })
-              }
+              onClick={() => setAuthView("forgot")}
               className="text-xs text-emerald-600 hover:underline"
             >
               Lupa password?
@@ -73,13 +68,8 @@ export function LoginForm() {
           </div>
           <div className="relative">
             <Lock className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground z-10 pointer-events-none" />
-            <PasswordInput id="password" value={password} onChange={setPassword} placeholder="Masukkan kata sandi..." autoComplete="current-password" className="pl-9" />
+            <PasswordInput id="password" value={password} onChange={setPassword} placeholder="Masukkan kata sandi..." autoComplete="current-password" className="pl-9" required />
           </div>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <input id="remember" type="checkbox" className="h-4 w-4 rounded border-input accent-emerald-600" defaultChecked />
-          <Label htmlFor="remember" className="text-sm font-normal cursor-pointer">Ingat saya selama 30 hari</Label>
         </div>
 
         <Button type="submit" disabled={loading} className="w-full bg-emerald-600 hover:bg-emerald-700 text-white h-10">

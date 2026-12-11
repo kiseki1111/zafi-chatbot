@@ -17,7 +17,34 @@ test.describe('Web CMS & Dashboard Authentication Flow', () => {
     await expect(page.locator('text=Masuk ke akun Anda')).toBeVisible();
     await expect(page.locator('#email')).toBeVisible();
     await expect(page.locator('#password')).toBeVisible();
+    await expect(page.locator('#password')).toHaveAttribute('required', '');
+    await expect(page.locator('#remember')).toHaveCount(0);
     await expect(page.locator('button:has-text("Masuk")')).toBeVisible();
+  });
+
+  test('Reset password menjelaskan jalur administrator tanpa mengklaim email terkirim', async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Lupa password?' }).click();
+
+    await expect(page.getByRole('heading', { name: 'Reset kata sandi' })).toBeVisible();
+    await expect(page.getByText(/Hubungi administrator sistem atau manajemen perusahaan/)).toBeVisible();
+    await expect(page.getByText(/tidak mengirim tautan reset otomatis/i)).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Kembali ke login' })).toBeVisible();
+  });
+
+  test('Status WhatsApp dashboard mengikuti pemeriksaan sesi live', async ({ page }) => {
+    await page.route(/\/api\/v1\/waha\/instances(?:\?.*)?$/, (route) =>
+      route.fulfill({ json: { data: { data: [{ name: 'cs-audit', instanceName: 'cs-audit', status: 'WORKING' }] } } }),
+    );
+    await page.route(/\/api\/v1\/waha\/instances\/cs-audit\/status(?:\?.*)?$/, (route) =>
+      route.fulfill({ json: { data: { status: 'STOPPED' } } }),
+    );
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Demo Manajer' }).click();
+
+    await expect(page.getByText('cs-audit', { exact: true })).toBeVisible();
+    await expect(page.getByText('Offline', { exact: true })).toBeVisible();
+    await expect(page.getByText('WhatsApp terputus')).toBeVisible();
   });
 
   test('Demo Manajer tetap di dashboard saat API tanpa sesi server mengembalikan 401', async ({ page }) => {

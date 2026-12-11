@@ -132,7 +132,10 @@ export function SettingsPage({ defaultTab = "bot_cs" }: { defaultTab?: string })
 
 function BotSettingsTab() {
   const { user } = useAuthStore();
+  const userId = user?.id;
+  const tenantId = user?.tenantId;
   const [loading, setLoading] = React.useState(true);
+  const [loadError, setLoadError] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [showPrompt, setShowPrompt] = React.useState(false);
   const [onboardingOpen, setOnboardingOpen] = React.useState(false);
@@ -185,37 +188,61 @@ function BotSettingsTab() {
     systemPrompt: "",
   });
 
+  const requestSettings = React.useCallback(async () => {
+    const fetchId = tenantId || (userId?.startsWith('u-') ? 'demo' : userId) || 'demo';
+    const res = await fetch(`/api/v1/tenant/${fetchId}/dashboard`);
+    if (!res.ok) throw new Error("Dashboard request failed");
+
+    const json = await res.json();
+    const tenant = (json?.data || json)?.tenant;
+    if (!tenant) throw new Error("Tenant settings are missing");
+    return tenant;
+  }, [tenantId, userId]);
+
+  const applySettings = React.useCallback((tenant: any) => {
+    setTenantInfo(tenant);
+    setSettings({
+      agentName: tenant.agentName || "Luna",
+      phone: tenant.phone || "",
+      agentTone: tenant.agentTone || "ramah dan profesional",
+      operatingHours: tenant.operatingHours || "",
+      address: tenant.address || "",
+      greetingMsg: tenant.greetingMsg || "",
+      systemPrompt: tenant.systemPrompt || "",
+    });
+  }, []);
+
   React.useEffect(() => {
-    async function load() {
-      try {
-        const fetchId = user?.tenantId || (user?.id?.startsWith('u-') ? 'demo' : user?.id) || 'demo';
-        const res = await fetch(`/api/v1/tenant/${fetchId}/dashboard`);
-        if (res.ok) {
-          const json = await res.json();
-          const data = json?.data || json;
-          const tenant = data?.tenant;
-          if (tenant) {
-            setTenantInfo(tenant);
-            setSettings({
-              agentName: tenant.agentName || "Luna",
-              phone: tenant.phone || "",
-              agentTone: tenant.agentTone || "ramah dan profesional",
-              operatingHours: tenant.operatingHours || "",
-              address: tenant.address || "",
-              greetingMsg: tenant.greetingMsg || "",
-              systemPrompt: tenant.systemPrompt || "",
-            });
-          }
-        }
-      } catch (e) {
-        console.error(e);
-      }
+    let mounted = true;
+    void requestSettings()
+      .then((tenant) => {
+        if (!mounted) return;
+        applySettings(tenant);
+        setLoadError(false);
+      })
+      .catch(() => {
+        if (mounted) setLoadError(true);
+      })
+      .finally(() => {
+        if (mounted) setLoading(false);
+      });
+    return () => { mounted = false; };
+  }, [requestSettings, applySettings]);
+
+  const loadSettings = React.useCallback(async () => {
+    setLoading(true);
+    setLoadError(false);
+    try {
+      applySettings(await requestSettings());
+    } catch {
+      setLoadError(true);
+    } finally {
       setLoading(false);
     }
-    load();
-  }, [user?.id, user?.tenantId]);
+  }, [requestSettings, applySettings]);
 
   async function handleSave() {
+    if (loading || loadError) return;
     setSaving(true);
     try {
       const targetId = user?.tenantId || (user?.id?.startsWith('u-') ? 'demo' : user?.id) || 'demo';
@@ -272,6 +299,27 @@ function BotSettingsTab() {
               <Skeleton className="h-24 w-full" />
             </div>
           </div>
+        </div>
+      </Card>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <Card className="p-6 space-y-3" role="alert">
+        <div className="flex items-start gap-3">
+          <AlertTriangle className="h-5 w-5 mt-0.5 text-amber-600 shrink-0" />
+          <div className="space-y-1">
+            <CardTitle className="text-base">Pengaturan belum berhasil dimuat</CardTitle>
+            <CardDescription>
+              Data terbaru belum tersedia. Coba muat ulang sebelum mengubah pengaturan agar nilai bawaan tidak menimpa konfigurasi tersimpan.
+            </CardDescription>
+          </div>
+        </div>
+        <div>
+          <Button onClick={() => void loadSettings()} variant="outline" disabled={loading}>
+            <RefreshCw className="h-4 w-4 mr-2" /> Coba lagi
+          </Button>
         </div>
       </Card>
     );
@@ -518,7 +566,7 @@ function BotSettingsTab() {
           </div>
 
           <div className="flex justify-end pt-5 border-t mt-2">
-            <Button onClick={handleSave} disabled={saving} className="bg-emerald-600 hover:bg-emerald-700 text-white">
+            <Button onClick={handleSave} disabled={saving || loading || loadError} className="bg-emerald-600 hover:bg-emerald-700 text-white">
               {saving ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <Save className="h-4 w-4 mr-2" />} 
               {saving ? 'Menyimpan...' : 'Simpan Pengaturan Asisten'}
             </Button>

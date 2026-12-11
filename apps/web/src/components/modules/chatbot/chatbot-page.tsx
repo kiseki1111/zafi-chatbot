@@ -2,6 +2,7 @@
 
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
+import { extractWahaSessions, normalizeWahaStatus } from "@/lib/waha-session";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -987,12 +988,9 @@ export function ChatbotPage() {
       if (!isMounted) return;
       consecutiveErrors = 0;
 
-      let sessionsData = data;
-      if (data && data.data && Array.isArray(data.data)) {
-        sessionsData = data.data;
-      }
       let mapped: { id: string; name: string; status: string }[] = [];
-      if (Array.isArray(sessionsData)) {
+      const sessionsData = extractWahaSessions(data);
+      if (sessionsData) {
         // Pertahankan sesi CS yang sedang terputus agar riwayat chat tetap bisa dilihat;
         // hanya kecualikan sesi asisten internal (`asisten-*`). Prioritaskan sesi WORKING di urutan atas.
         mapped = sessionsData
@@ -1001,16 +999,10 @@ export function ChatbotPage() {
             return sName && !sName.startsWith("asisten-");
           })
           .map((d: any) => {
-            const rawStatus = String(d?.status || "").toUpperCase();
             return {
-              id: d.instanceName || d.name,
-              name: d.name || d.instanceName,
-              status:
-                rawStatus === "WORKING"
-                  ? "working"
-                  : rawStatus
-                    ? rawStatus.toLowerCase()
-                    : "offline",
+              id: String(d.instanceName || d.name),
+              name: String(d.name || d.instanceName),
+              status: normalizeWahaStatus(d.status),
             };
           })
           .sort((a, b) => {
@@ -1049,13 +1041,7 @@ export function ChatbotPage() {
       if (!isMounted) return;
       consecutiveErrors = 0;
       const payload = raw?.data ?? raw;
-      const rawStatus = String(payload?.status || "").toUpperCase();
-      const nextStatus =
-        rawStatus === "WORKING"
-          ? "working"
-          : rawStatus
-            ? rawStatus.toLowerCase()
-            : "offline";
+      const nextStatus = normalizeWahaStatus(payload?.status);
       setSessions((prev) =>
         prev.map((s) => (s.id === activeName ? { ...s, status: nextStatus } : s)),
       );
@@ -1504,8 +1490,12 @@ export function ChatbotPage() {
       };
     } catch {}
 
-    // Fallback Poll every 3 seconds (memastikan sinkronisasi pesan baru secepat mungkin)
-    const interval = setInterval(fetchLatest, 3000);
+    // Poll only while SSE is unavailable; pause background refreshes to save mobile data and battery.
+    const pollFallback = () => {
+      if (document.visibilityState !== "visible" || eventSource?.readyState === 1) return;
+      fetchLatest();
+    };
+    const interval = window.setInterval(pollFallback, 5000);
     
     // Fetch immediately when user focuses back on the tab
     const onFocus = () => fetchLatest();
@@ -2040,7 +2030,9 @@ export function ChatbotPage() {
           actionLabel="Hubungkan WhatsApp"
           onAction={() => setView("settings")}
           onClose={markSeen}
-          className="mb-1"
+          className="mb-1 shrink-0 p-2 sm:p-4"
+          descriptionClassName="line-clamp-2 sm:line-clamp-none"
+          mobileTouchTargets
         />
       )}
 
@@ -2061,7 +2053,7 @@ export function ChatbotPage() {
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Cari nama atau nomor…"
-                className="pl-8 h-8"
+                className="pl-8 h-11 sm:h-8 text-base md:text-sm"
               />
             </div>
 
@@ -2077,7 +2069,7 @@ export function ChatbotPage() {
                   key={f.key}
                   onClick={() => setChatFilter(f.key)}
                   className={cn(
-                    "shrink-0 rounded-full px-2.5 py-1 text-[11px] font-medium border transition-colors",
+                    "inline-flex min-h-11 sm:min-h-7 shrink-0 items-center justify-center rounded-full px-2.5 py-1 text-[11px] font-medium border transition-colors",
                     chatFilter === f.key
                       ? "bg-emerald-600 text-white border-emerald-600"
                       : "bg-muted/50 text-muted-foreground border-transparent hover:bg-muted"
@@ -2150,11 +2142,12 @@ export function ChatbotPage() {
                   >
                     <ChevronLeft className="h-5 w-5" />
                   </Button>
-                  <div
-                    role="button"
-                    tabIndex={0}
+                  <Button
+                    type="button"
+                    variant="ghost"
                     onClick={() => setProfileModalOpen(true)}
-                    className="flex items-center gap-2.5 min-w-0 cursor-pointer hover:opacity-85 transition-opacity"
+                    aria-label={`Buka profil WhatsApp ${activeContact.name}`}
+                    className="h-11 min-w-0 flex-1 justify-start gap-2.5 rounded-md p-0 text-left text-foreground hover:bg-transparent hover:opacity-85 transition-opacity"
                     title="Klik untuk melihat detail profil WhatsApp"
                   >
                     <div className="relative shrink-0">
@@ -2198,7 +2191,7 @@ export function ChatbotPage() {
                         +{activeContact.phone}
                       </p>
                     </div>
-                  </div>
+                  </Button>
                 </div>
 
                 {/* Right Header Actions */}
@@ -2208,7 +2201,7 @@ export function ChatbotPage() {
                     variant={activeContact.mode === "human" ? "default" : "outline"}
                     size="sm"
                     className={cn(
-                      "h-8 px-2.5 text-xs gap-1.5 font-medium shadow-2xs rounded-lg transition-all",
+                      "h-11 min-h-11 sm:h-8 sm:min-h-8 px-2.5 text-xs gap-1.5 font-medium shadow-2xs rounded-lg transition-all",
                       activeContact.mode === "human"
                         ? "bg-blue-600 hover:bg-blue-700 text-white border-blue-600"
                         : "border-emerald-600/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30"
@@ -2234,7 +2227,7 @@ export function ChatbotPage() {
                   <Button
                     variant="ghost"
                     size="icon"
-                    className="h-8 w-8 text-muted-foreground hover:text-foreground rounded-lg"
+                    className="h-11 w-11 shrink-0 text-muted-foreground hover:text-foreground rounded-lg sm:h-8 sm:w-8"
                     onClick={() => setInfoOpenMobile(true)}
                     aria-label="Info kontak"
                   >
@@ -2367,7 +2360,7 @@ export function ChatbotPage() {
                     </Button>
                   </div>
                 )}
-                <div className="flex items-center gap-1.5 w-full">
+                <div className="flex items-end gap-1.5 w-full">
                   <input
                     type="file"
                     ref={imageInputRef}
@@ -2382,11 +2375,13 @@ export function ChatbotPage() {
                     className="h-11 w-11 shrink-0 text-muted-foreground hover:text-foreground"
                     onClick={() => imageInputRef.current?.click()}
                     disabled={isSending}
+                    aria-label="Tambahkan gambar"
                     title="Kirim gambar"
                   >
                     <ImageIcon className="h-4.5 w-4.5" />
                   </Button>
-                  <Input
+                  <Textarea
+                    rows={1}
                     value={input}
                     onChange={(e) => {
                       setInput(e.target.value);
@@ -2394,18 +2389,20 @@ export function ChatbotPage() {
                     }}
                     onPaste={handlePaste}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.shiftKey) {
+                      if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                         e.preventDefault();
                         sendMessage(input);
                       }
                     }}
                     disabled={isSending}
+                    enterKeyHint="send"
+                    aria-label="Pesan untuk pelanggan"
                     placeholder={
                       isSending
                         ? "Mengirim pesan ke WhatsApp..."
-                        : "Ketik pesan / tempel screenshot (Ctrl+V)..."
+                        : "Tulis pesan atau tempel gambar..."
                     }
-                    className="h-11 text-xs"
+                    className="min-h-11 max-h-24 resize-none overflow-y-auto px-3 py-2 text-base leading-5 md:text-sm"
                   />
                   <Button
                     type="button"
@@ -2418,6 +2415,7 @@ export function ChatbotPage() {
                     )}
                     onClick={() => sendMessage(input)}
                     disabled={isSending || (!input.trim() && !imagePreview)}
+                    aria-label="Kirim pesan"
                     title="Kirim pesan"
                   >
                     {isSending ? (

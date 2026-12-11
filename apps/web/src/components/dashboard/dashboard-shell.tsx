@@ -152,6 +152,17 @@ export function DashboardShell() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.id, user?.role, enabledMenus]);
 
+  useEffect(() => {
+    if (!user) return;
+    const safeRole = (user.role || "operator").toLowerCase() as Role;
+    if (canAccess(safeRole, view, enabledMenus, user)) return;
+    const fallback = defaultViewForRole(safeRole);
+    setView(fallback);
+    const params = new URLSearchParams(window.location.search);
+    params.set("view", fallback);
+    window.history.replaceState(window.history.state, "", `?${params.toString()}`);
+  }, [user?.id, user?.role, enabledMenus, view, setView]);
+
   // 4. Reset internal state upon new login
   useEffect(() => {
     if (user) resetForRole((user.role || "operator").toLowerCase() as Role);
@@ -160,8 +171,13 @@ export function DashboardShell() {
 
   if (!user) return null;
 
+  const safeRole = (user.role || "operator").toLowerCase() as Role;
+  const renderedView = canAccess(safeRole, view, enabledMenus, user)
+    ? view
+    : defaultViewForRole(safeRole);
+
   const render = () => {
-    switch (view as ViewKey) {
+    switch (renderedView as ViewKey) {
       case "platform_overview": return <PlatformOverviewPage />;
       case "clients": return <ClientsPage />;
       case "waha_monitor": return <WahaMonitorPage />;
@@ -201,9 +217,10 @@ export function DashboardShell() {
         <Topbar />
         <main className={cn(
           "flex-1 overflow-x-hidden [scrollbar-gutter:stable]",
-          (view === "chatbot" || view === "crm" || view === "assistant_chat") ? "p-0 lg:p-2 pb-16 lg:pb-2 overflow-hidden flex flex-col" : "p-4 lg:p-6 pb-20 lg:pb-6 overflow-y-scroll"
+          renderedView === "crm" ? "p-0 lg:p-2 pb-16 lg:pb-2 overflow-x-hidden overflow-y-auto lg:overflow-hidden flex flex-col" :
+          (renderedView === "chatbot" || renderedView === "assistant_chat") ? "p-0 lg:p-2 pb-16 lg:pb-2 overflow-hidden flex flex-col" : "p-4 lg:p-6 pb-20 lg:pb-6 overflow-y-scroll"
         )}>
-          <div key={view} className={cn("animate-in fade-in-50 slide-in-from-bottom-2 duration-200 ease-out", (view === "chatbot" || view === "crm" || view === "assistant_chat") && "flex-1 flex flex-col min-h-0")}>
+          <div key={renderedView} className={cn("animate-in fade-in-50 slide-in-from-bottom-2 duration-200 ease-out", (renderedView === "chatbot" || renderedView === "crm" || renderedView === "assistant_chat") && "flex-1 flex flex-col min-h-0", renderedView === "crm" && "min-h-full lg:min-h-0")}>
             {render()}
           </div>
         </main>
